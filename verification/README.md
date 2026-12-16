@@ -91,3 +91,27 @@ java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tl
 TLC explored 922 generated states, 384 distinct states, depth 9. Provider isolation,
 snapshot stability and progress under weak fairness passed. This is a bounded control-flow
 check, not a proof of token authenticity, the underlying crypto or HTTP behavior.
+
+## KMIP framing and multi-step rewrap
+
+`Kmip.tla` models a two-key rewrap. The model explores all 64 combinations of
+source delegation, target delegation and supplied target IDs. Responses to each
+round can arrive in either order. Register and Create assign identifiers, Activate
+makes an assigned key usable, and a supplied identifier bypasses both steps.
+Get on a target represents fetching the wrapping key and wrapping locally;
+Encrypt delegates that operation. Network failure aborts rather than replaying
+the request. The model checks that neither a partially received batch nor an
+inactive key can advance to publication, and checks progress under weak fairness.
+
+```sh
+cd verification
+java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tlc-kmip Kmip.tla
+```
+
+TLC generated 2,784 states, 1,728 distinct, depth 14. Safety, the round barrier
+and progress passed. Separately, `kani src/bounds.rs --harness ttlv_size_is_exact`
+checks the Rust TTLV length helper for arbitrary 32-bit lengths and available
+buffer sizes. The helper accounts for the eight-byte header and up to seven
+bytes of padding, and rejects sizes exceeding the enclosing structure. All 14
+checks and two cover goals passed. These checks do not prove the entire parser,
+TLS implementation or cryptographic operations.
