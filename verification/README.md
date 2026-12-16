@@ -1,0 +1,59 @@
+# Automatic CSFLE, QE alias resolution and indexed QE read model
+
+`CsfleEngine.tla` models two successive operations and two possible keys. It checks local or remote schema resolution, explicit bypass, shared analysis versus a driver-mediated markings reply, empty results, partial and complete vault batches, aborts, and cache retention/expiry. The model tracks **required**, **received** and **resolved** separately. Only a complete key round can publish new entries to the next context's cache.
+
+`Select` models any alias keys required by encrypted fields before analysis or bypass. `AliasKeys` must complete before entering analysis. `Plan` retains those resolved keys while adding any requests from placeholders. `alias_probe.py` checks concrete sequences with the pinned C library.
+
+`IndexedRead` models discovering user keys after opening the server envelope. The initial index keys may already be cached. `Open` adds the newly discovered user keys, and only unresolved ones need a second vault round. `qe_probe.py` compares concrete two-round traces with the C reference, including failure when the second key is missing.
+
+`Safety` checks that ready/done requires every requested key and either completed planning or bypass; only the daemon path enters markings, and only done releases output. `Progress` checks that active operations eventually reach done or error, assuming weak fairness of the combined driver/engine step. It does not assume new operations arrive. This is a bounded protocol model, not a refinement proof of the Rust implementation. It abstracts away bytes, cryptography, namespace identity, handshake versions, cross-DB options, actual time, threads, and remote KMS. `auto_probe.py` and `schema_probe.py` check concrete public API behavior separately.
+
+From `libmongocrypt-rs/verification` with Java on PATH:
+
+```sh
+mkdir -p ../build
+curl -fsSL -o ../build/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+shasum -a 256 ../build/tla2tools.jar
+java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tlc CsfleEngine.tla
+```
+
+TLC 1.8.0 (`23fd7a13617b05a86f2ed3de0d86776968fa1f4096bbff2f5db98190728d091d`), Homebrew OpenJDK 27 on macOS arm64: 3,805 states generated, 1,175 distinct, depth 15, empty queue. No invariant or temporal-property violations.
+
+## Shared cache and analyzer lifecycle
+
+From `libmongocrypt-rs/` with the workspace compiler environment:
+
+```sh
+RUSTFLAGS='--cfg cache_loom' cargo test --locked --lib cache_loom
+cargo test --locked --lib concurrent_real_analyzer -- --ignored
+build/py312/bin/python cache_probe.py
+```
+
+The test-only `cache_loom` switch replaces the engine's key-cache mutex with Loom's mutex.
+Three models exercise `Context::request_keys`, `Broker::feed` with synthetic authenticated
+entries, and `Context::done` under two-worker schedules. They check alias replacement after
+overlapping misses, atomic publication and expiry of a pair, and failure racing a successful
+commit. These tests use normal `Arc` ownership and model the cache lock, not atomic reference
+counts, native callbacks, cryptography, or the C ABI. Use the indicated test filter so the
+instrumented mutex runs inside `loom::model`.
+
+Ordinary Rust tests age a schema, refresh it on a second thread while retaining the first
+command's analysis view, and exercise the reference analyzer stub. The separate ignored test
+uses `build/analyzer9/lib/mongo_crypt_v1.dylib`. Four workers hold overlapping analyzer
+references and issue independent queries; the slot must empty after their last release and
+support a subsequent load. The C API still requires exclusive destruction of each handle.
+
+`CacheLifecycle.tla` models three one-shot contexts competing for one pair of selectors. Each
+cold writer tags its batch with its identity. Readers must obtain either a complete, published
+pair or a miss. Expiration can evict the pair; it must never change a pinned snapshot. The
+model permits incomplete and aborted batches and checks eventual termination under weak
+fairness. Its all-or-nothing pair models keys from one round, not arbitrary cache contents.
+
+```sh
+cd verification
+java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tlc-cache CacheLifecycle.tla
+```
+
+TLC generated 8,343 states, 2,681 distinct, depth 17. Safety, snapshot stability and progress
+passed. This models Rust's complete-round publication rule; the [ABI probe](../cache_probe.py)
+separately records the pinned C implementation's earlier visibility of individual keys.

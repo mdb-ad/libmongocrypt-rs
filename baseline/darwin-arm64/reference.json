@@ -1,0 +1,25 @@
+{
+  "binding": "852b788d2900fa11cffa9ca2efd91bf4dee55bdc",
+  "compiler": "Homebrew clang version 23.1.7",
+  "crypto": {
+    "MONGOCRYPT_ENABLE_CRYPTO": "1",
+    "MONGOCRYPT_ENABLE_CRYPTO_CNG": "0",
+    "MONGOCRYPT_ENABLE_CRYPTO_COMMON_CRYPTO": "1",
+    "MONGOCRYPT_ENABLE_CRYPTO_LIBCRYPTO": "0",
+    "MONGOCRYPT_ENABLE_CRYPTO_OPENSSL": "0"
+  },
+  "fixture_sha256": "736a456a21d827ea6fcd5968d5605e950b7a27517157d8ac4e7dfcc618bfbbde",
+  "libbson": "1.29.0",
+  "options": {
+    "BUILD_VERSION": "1.21.4-1-gaacbe565",
+    "CMAKE_BUILD_TYPE": "Debug",
+    "MONGOCRYPT_ENABLE_DECIMAL128": "ON",
+    "USE_SHARED_LIBBSON": "OFF"
+  },
+  "revisions": {
+    "libmongocrypt": "aacbe565987aae3df8a8ddd3db0c4b83bf3868cd",
+    "mongo-c-driver": "9376d918d835732e0c6473ced3125e8a18b2b645",
+    "mongo-rust-driver": "1ead1e4f60b3458c5109cb12f828eaff7617863e",
+    "specifications": "eb2ee1e529cf1c2fbf8bd54c32dc32c644306d0d"
+  }
+}

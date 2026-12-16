@@ -1,0 +1,430 @@
+//! Local KMS, key documents, and the per-client key cache.
+use crate::{Bytes, Id, Key, Result, crypto::Backend};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bson::{
+    Binary, DateTime, RawDocument, RawDocumentBuf, cstr,
+    raw::{RawArrayBuf, RawBsonRef},
+    rawdoc,
+    spec::BinarySubtype,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+pub type Providers = HashMap<String, Key>;
+const BAD: &str = "invalid key document";
+
+pub fn document(bytes: &[u8]) -> Result<&RawDocument> {
+    let doc = RawDocument::from_bytes(bytes).map_err(|_| "malformed bson")?;
+    let mut seen = HashSet::new();
+    for item in doc.iter() {
+        let (name, _) = item.map_err(|_| "malformed bson")?;
+        if !seen.insert(name.as_str()) {
+            return Err("duplicate field");
+        }
+    }
+    Ok(doc)
+}
+
+fn local(name: &str) -> Result<()> {
+    if name == "local"
+        || name.strip_prefix("local:").is_some_and(|s| {
+            !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+    {
+        Ok(())
+    } else {
+        Err("only local KMS providers are supported")
+    }
+}
+
+pub fn providers(bytes: &[u8]) -> Result<Providers> {
+    let mut result = Providers::new();
+    for item in document(bytes)?.iter() {
+        let (name, value) = item.map_err(|_| "invalid KMS provider")?;
+        local(name.as_str())?;
+        let doc = value
+            .as_document()
+            .ok_or("expected KMS provider document")?;
+        if document(doc.as_bytes())?.iter().count() != 1 {
+            return Err("expected only local key");
+        }
+        let mut key = Key::new([0; 96]);
+        let err = "local key must be 96 bytes";
+        match doc.get("key").map_err(|_| err)? {
+            Some(RawBsonRef::Binary(bin)) if bin.bytes.len() == 96 => {
+                key.copy_from_slice(bin.bytes)
+            }
+            Some(RawBsonRef::String(b64)) if STANDARD.decode_slice(b64, &mut key[..]) == Ok(96) => {
+            }
+            _ => return Err(err),
+        }
+        result.insert(name.to_string(), key);
+    }
+    Ok(result)
+}
+
+pub fn provider(bytes: &[u8]) -> Result<&str> {
+    let doc = document(bytes)?;
+    if doc.iter().count() != 1 {
+        return Err("unexpected master key field");
+    }
+    let name = doc.get_str("provider").map_err(|_| "expected provider")?;
+    local(name)?;
+    Ok(name)
+}
+
+fn uuid(id: Id) -> Binary {
+    Binary {
+        subtype: BinarySubtype::Uuid,
+        bytes: id.to_vec(),
+    }
+}
+
+pub fn wrap(backend: &Backend, kek: &Key, material: &Key) -> Result<Binary> {
+    Ok(Binary {
+        subtype: BinarySubtype::Generic,
+        bytes: backend.encrypt(kek, &[], &material[..], true)?,
+    })
+}
+
+pub fn create(
+    backend: &Backend,
+    wrapped: Binary,
+    names: &[String],
+    provider: &str,
+) -> Result<Bytes> {
+    let mut id = [0; 16];
+    backend.random(&mut id)?;
+    id[6] = (id[6] & 0x0f) | 0x40;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    let mut doc = rawdoc! {"_id":uuid(id)};
+    if !names.is_empty() {
+        doc.append(
+            cstr!("keyAltNames"),
+            names
+                .iter()
+                .rev()
+                .map(String::as_str)
+                .collect::<RawArrayBuf>(),
+        );
+    }
+    let now = DateTime::now();
+    doc.append(cstr!("keyMaterial"), wrapped);
+    doc.append(cstr!("creationDate"), now);
+    doc.append(cstr!("updateDate"), now);
+    doc.append(cstr!("status"), 0);
+    doc.append(cstr!("masterKey"), rawdoc! {"provider":provider});
+    Ok(Bytes::new(doc.into_bytes()))
+}
+
+#[derive(Clone)]
+pub struct Entry {
+    pub id: Id,
+    pub aliases: Vec<String>,
+    pub key: Arc<Key>,
+    pub provider: String,
+}
+
+impl Entry {
+    pub fn parse(input: &[u8], providers: &Providers, backend: &Backend) -> Result<Self> {
+        let doc = document(input)?;
+        let uuid = doc.get_binary("_id").map_err(|_| BAD)?;
+        if uuid.subtype != BinarySubtype::Uuid {
+            return Err(BAD);
+        }
+        let id = uuid.bytes.try_into().map_err(|_| BAD)?;
+        let master = doc.get_document("masterKey").map_err(|_| BAD)?;
+        let provider = provider(master.as_bytes())?;
+        let kek = providers.get(provider).ok_or("unconfigured KMS provider")?;
+        for name in ["creationDate", "updateDate"] {
+            doc.get_datetime(name).map_err(|_| BAD)?;
+        }
+        doc.get("status").map_err(|_| BAD)?.ok_or(BAD)?;
+        let mut aliases = Vec::new();
+        if let Some(names) = doc.get("keyAltNames").map_err(|_| BAD)? {
+            for item in names.as_array().ok_or(BAD)? {
+                let name = item.map_err(|_| BAD)?.as_str().ok_or(BAD)?.to_owned();
+                if aliases.contains(&name) {
+                    return Err("unexpected duplicate keyAltNames");
+                }
+                aliases.push(name);
+            }
+        }
+        let wrapped = doc.get_binary("keyMaterial").map_err(|_| BAD)?;
+        if wrapped.subtype != BinarySubtype::Generic || wrapped.bytes.len() != 160 {
+            return Err(BAD);
+        }
+        let raw = backend.decrypt(kek, &[], wrapped.bytes)?;
+        let key = Arc::new(Key::new(raw.as_slice().try_into().map_err(|_| BAD)?));
+        Ok(Self {
+            id,
+            aliases,
+            key,
+            provider: provider.to_owned(),
+        })
+    }
+
+    pub fn rewrap(
+        &self,
+        backend: &Backend,
+        providers: &Providers,
+        target: Option<&str>,
+    ) -> Result<RawDocumentBuf> {
+        let name = target.unwrap_or(&self.provider);
+        let kek = providers.get(name).ok_or("unconfigured KMS provider")?;
+        let material = wrap(backend, kek, &self.key)?;
+        Ok(rawdoc! {"keyMaterial":material,"masterKey":{"provider":name},"_id":uuid(self.id)})
+    }
+
+    fn intersects(&self, other: &Self) -> bool {
+        self.id == other.id || self.aliases.iter().any(|a| other.aliases.contains(a))
+    }
+}
+
+#[derive(Default)]
+pub struct Cache(Vec<(Instant, Entry)>);
+
+impl Cache {
+    pub fn expire(&mut self, ttl: Duration) {
+        self.expire_at(ttl, Instant::now());
+    }
+    pub(crate) fn expire_at(&mut self, ttl: Duration, now: Instant) {
+        if !ttl.is_zero() {
+            // C evicts only after the configured number of milliseconds.
+            self.0
+                .retain(|(when, _)| now.duration_since(*when).as_millis() <= ttl.as_millis());
+        }
+    }
+    fn insert(&mut self, entry: Entry, now: Instant) {
+        self.0.retain(|(_, e)| !entry.intersects(e));
+        self.0.push((now, entry));
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Request {
+    Id(Id),
+    Alias(String),
+}
+
+impl Request {
+    fn matches(&self, e: &Entry) -> bool {
+        match self {
+            Self::Id(id) => *id == e.id,
+            Self::Alias(name) => e.aliases.contains(name),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Broker {
+    pending: Vec<Request>,
+    aliases: HashMap<String, Id>,
+    pub keys: HashMap<Id, Arc<Key>>,
+    pub fetched: Vec<Entry>,
+}
+
+impl Broker {
+    pub fn resolve(&self, request: &Request) -> Result<(Id, &Key)> {
+        let id = match request {
+            Request::Id(id) => id,
+            Request::Alias(name) => self.aliases.get(name).ok_or("missing key alt name")?,
+        };
+        Ok((*id, self.keys.get(id).ok_or("missing key")?))
+    }
+
+    pub fn request(&mut self, cache: &Cache, request: Request) {
+        // An alias lookup may have already pinned this UUID for this operation.
+        if let Request::Id(id) = &request
+            && self.keys.contains_key(id)
+        {
+            return;
+        }
+        if let Some((_, e)) = cache.0.iter().find(|(_, e)| request.matches(e)) {
+            if let Request::Alias(name) = request {
+                self.aliases.insert(name, e.id);
+            }
+            self.keys.insert(e.id, e.key.clone());
+        } else if !self.pending.contains(&request) {
+            self.pending.push(request);
+        }
+    }
+
+    pub fn filter(&self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut ids = RawArrayBuf::new();
+        let mut names = RawArrayBuf::new();
+        for request in self.pending.iter().rev() {
+            match request {
+                Request::Id(id) => ids.push(uuid(*id)),
+                Request::Alias(name) => names.push(name.as_str()),
+            }
+        }
+        Some(rawdoc! {"$or":[{"_id":{"$in":ids}},{"keyAltNames":{"$in":names}}]}.into_bytes())
+    }
+
+    pub fn feed(&mut self, e: Entry, any: bool) -> Result<()> {
+        if self.fetched.iter().any(|old| old.intersects(&e)) {
+            return Err("keys returned have duplicate keyAltNames or _id");
+        }
+        if !any && !self.pending.iter().any(|r| r.matches(&e)) {
+            return Err("unexpected key returned");
+        }
+        self.pending.retain(|r| {
+            if !r.matches(&e) {
+                return true;
+            }
+            if let Request::Alias(name) = r {
+                self.aliases.insert(name.clone(), e.id);
+            }
+            false
+        });
+        self.keys.insert(e.id, e.key.clone());
+        self.fetched.push(e);
+        Ok(())
+    }
+
+    pub fn commit(&self, cache: &mut Cache) -> Result<()> {
+        if !self.pending.is_empty() {
+            return Err(
+                "not all keys requested were satisfied. Verify that key vault DB/collection name was correctly specified.",
+            );
+        }
+        // A complete batch becomes visible together and ages from one instant.
+        let now = Instant::now();
+        for entry in &self.fetched {
+            cache.insert(entry.clone(), now);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn id(doc: &Value) -> Id {
+        [doc["_id"].as_u64().unwrap() as u8; 16]
+    }
+
+    fn aliases(doc: &Value) -> Vec<String> {
+        doc["keyAltNames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn reference_cache_cases() {
+        // Replay the reference broker's request/reply sets using synthetic local
+        // wraps. The provider flag in the mixed case is irrelevant after unwrap.
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../libmongocrypt/test/data/cache-tests.json"
+        ))
+        .unwrap();
+        let backend = Backend::default();
+        let providers = Providers::from([("local".into(), Key::new([3; 96]))]);
+        let wrapped = wrap(&backend, &providers["local"], &Key::new([1; 96])).unwrap();
+        let entry = |v: &Value| {
+            let names: RawArrayBuf = aliases(v).into_iter().collect();
+            let doc = rawdoc! {"_id":uuid(id(v)),"keyAltNames":names,"masterKey":{"provider":"local"},
+            "creationDate":DateTime::now(),"updateDate":DateTime::now(),"status":0,"keyMaterial":wrapped.clone()};
+            Entry::parse(doc.as_bytes(), &providers, &backend)
+        };
+        for case in cases {
+            let mut cache = Cache::default();
+            for item in case["cached"].as_array().unwrap() {
+                cache.insert(entry(item).unwrap(), Instant::now());
+            }
+            let mut broker = Broker::default();
+            for r in case["requests"].as_array().unwrap() {
+                broker.request(
+                    &cache,
+                    match r["keyAltName"].as_str() {
+                        Some(name) => Request::Alias(name.to_owned()),
+                        None => Request::Id(id(r)),
+                    },
+                );
+            }
+            let outcome = (|| {
+                for reply in case["replies"].as_array().into_iter().flatten() {
+                    broker.feed(entry(reply)?, false)?;
+                }
+                broker.commit(&mut cache)
+            })();
+            let expected = &case["expect"];
+            if let Some(msg) = expected["errmsg"].as_str() {
+                assert!(outcome.unwrap_err().contains(msg), "{case}");
+            } else {
+                outcome.unwrap();
+                let expected = expected["cached"].as_array().unwrap();
+                assert_eq!(cache.0.len(), expected.len(), "{case}");
+                for v in expected {
+                    assert!(
+                        cache
+                            .0
+                            .iter()
+                            .any(|(_, e)| e.id == id(v) && e.aliases == aliases(v)),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_does_not_invalidate_active_requests() {
+        let mut cache = Cache::default();
+        let start = Instant::now();
+        cache.insert(
+            Entry {
+                id: [8; 16],
+                aliases: vec!["x".into()],
+                key: Arc::new(Key::new([1; 96])),
+                provider: "local".into(),
+            },
+            start,
+        );
+        let ttl = Duration::from_millis(10);
+        let expired = start + ttl + Duration::from_millis(1);
+        cache.expire_at(Duration::ZERO, expired);
+        cache.expire_at(ttl, start + ttl);
+        let mut active = Broker::default();
+        active.request(&cache, Request::Alias("x".into()));
+        cache.expire_at(ttl, expired);
+        let mut next = Broker::default();
+        next.request(&cache, Request::Id([8; 16]));
+        assert!(next.filter().is_some());
+        assert!(active.keys.contains_key(&[8; 16]));
+    }
+
+    #[test]
+    fn mcgrew_reference_vector() {
+        let v: Value = serde_json::from_str(include_str!(
+            "../../libmongocrypt/test/data/roundtrip/mcgrew.json"
+        ))
+        .unwrap();
+        let hex = |field: &str| -> Vec<u8> {
+            let s = v[0][field].as_str().unwrap();
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let key = Key::new(hex("key").try_into().unwrap());
+        assert_eq!(
+            *Backend::default()
+                .decrypt(&key, &hex("aad"), &hex("ciphertext"))
+                .unwrap(),
+            hex("plaintext")
+        );
+    }
+}

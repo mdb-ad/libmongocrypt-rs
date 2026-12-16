@@ -1,0 +1,148 @@
+//! Standalone integration smoke test for the Rust driver's `in-use-encryption`
+//! feature (explicit CSFLE via `ClientEncryption`) against a local mongod.
+//!
+//! Build:
+//!   MONGOCRYPT_LIB_DIR=$HOME/mongo/libmongocrypt/install/lib cargo build
+//!
+//! Run (macOS):
+//!   DYLD_LIBRARY_PATH=$HOME/mongo/libmongocrypt/install/lib \
+//!   MONGO_URI="mongodb://localhost:27017/?directConnection=true" \
+//!   ./target/debug/driver-smoke
+
+use mongocrypt::ctx::Algorithm;
+use mongodb::{
+    Client, Namespace,
+    bson::{Binary, RawBson, doc},
+    client_encryption::{ClientEncryption, LocalMasterKey, MasterKey},
+};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let uri = std::env::var("MONGO_URI")
+        .unwrap_or_else(|_| "mongodb://localhost:27017/?directConnection=true".to_string());
+    let client = Client::with_uri_str(&uri)
+        .await
+        .expect("failed to connect to local mongod");
+    client
+        .database("admin")
+        .run_command(doc! { "ping": 1 })
+        .await
+        .expect("ping failed");
+
+    // 96-byte local KMS master key.
+    let local_key: Vec<u8> = (0..96u8).collect();
+
+    let alias = format!("driver-smoke-{}", mongodb::bson::oid::ObjectId::new());
+    let client_encryption = ClientEncryption::new(
+        client.clone(),
+        Namespace::new("driver_smoke", "key_vault"),
+        [(mongocrypt::ctx::KmsProvider::local(), doc! { "key": Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: local_key.clone() } }, None)],
+    )
+    .expect("failed to build ClientEncryption");
+
+    // --- create_data_key ------------------------------------------------
+    let key_id = client_encryption
+        .create_data_key(MasterKey::Local(LocalMasterKey::builder().build()))
+        .key_alt_names(vec![alias.clone()])
+        .await
+        .expect("create_data_key failed");
+    println!("create_data_key: ok (uuid {:?})", key_id.bytes);
+
+    // --- encrypt deterministic -------------------------------------------
+    let plaintext = "driver-smoke deterministic payload";
+    let det_ct = client_encryption
+        .encrypt(plaintext, key_id.clone(), Algorithm::Deterministic)
+        .await
+        .expect("deterministic encrypt failed");
+    println!("encrypt (deterministic): ok ({} bytes)", det_ct.bytes.len());
+
+    // --- encrypt random ----------------------------------------------------
+    let rnd_ct = client_encryption
+        .encrypt(
+            "driver-smoke random payload",
+            key_id.clone(),
+            Algorithm::Random,
+        )
+        .await
+        .expect("random encrypt failed");
+    println!("encrypt (random): ok ({} bytes)", rnd_ct.bytes.len());
+
+    // Deterministic ciphertexts of the same plaintext must be equal; random ones
+    // encrypt the same plaintext differently.
+    let det_ct2 = client_encryption
+        .encrypt(plaintext, key_id.clone(), Algorithm::Deterministic)
+        .await
+        .expect("deterministic encrypt failed");
+    assert_eq!(
+        det_ct.bytes, det_ct2.bytes,
+        "deterministic ciphertext must be stable"
+    );
+    let other = client_encryption
+        .encrypt(
+            "driver-smoke random payload",
+            key_id.clone(),
+            Algorithm::Random,
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        other.bytes, rnd_ct.bytes,
+        "random encryption repeated its IV"
+    );
+
+    // --- decrypt ------------------------------------------------------------
+    let det_pt = client_encryption
+        .decrypt(det_ct.as_raw_binary())
+        .await
+        .expect("decrypt failed");
+    assert_eq!(
+        det_pt,
+        RawBson::from(plaintext),
+        "deterministic roundtrip failed"
+    );
+    let rnd_pt = client_encryption
+        .decrypt(rnd_ct.as_raw_binary())
+        .await
+        .expect("decrypt failed");
+    assert_eq!(
+        rnd_pt,
+        RawBson::from("driver-smoke random payload"),
+        "random roundtrip failed"
+    );
+    println!("decrypt: ok (deterministic + random roundtrip)");
+
+    // --- key alt name ------------------------------------------------------
+    let alt_ct = client_encryption
+        .encrypt(plaintext, alias.clone(), Algorithm::Deterministic)
+        .await
+        .expect("encrypt by alt name failed");
+    assert_eq!(alt_ct, det_ct);
+    let alt_pt = client_encryption
+        .decrypt(alt_ct.as_raw_binary())
+        .await
+        .expect("decrypt by alt name failed");
+    assert_eq!(
+        alt_pt,
+        RawBson::from(plaintext),
+        "alt-name roundtrip failed"
+    );
+
+    let key_by_alt = client_encryption
+        .get_key_by_alt_name(&alias)
+        .await
+        .expect("get_key_by_alt_name failed")
+        .expect("key not found by alt name");
+    assert_eq!(
+        key_by_alt.get_binary("_id").unwrap().to_binary(),
+        key_id,
+        "key found by alt name does not match created key"
+    );
+    println!("key alt name: ok (encrypt/decrypt/get_key_by_alt_name)");
+
+    client_encryption
+        .delete_key(&key_id)
+        .await
+        .expect("delete test key");
+
+    println!("SMOKE TEST PASSED");
+}
