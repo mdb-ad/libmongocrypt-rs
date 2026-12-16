@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod automatic;
+mod aws;
 mod bounds;
 mod command;
 mod crypto;

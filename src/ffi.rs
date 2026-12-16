@@ -4,6 +4,7 @@
 //! Views into context buffers are read-only and expire at context destruction.
 use crate::{
     Key, Result,
+    aws::{Credentials, Master},
     crypto::Backend,
     engine::{Client, Context},
     keys,
@@ -155,6 +156,28 @@ pub(crate) unsafe fn configure(p: *mut Crypt, f: impl FnOnce(&mut Backend) -> Re
 }
 
 export! {fn mongocrypt_is_crypto_available() -> bool {true}}
+unsafe fn text<'a>(p: *const c_char, len: i32, err: &'static str) -> Result<&'a str> {
+    if p.is_null() || len < -1 {
+        return Err(err);
+    }
+    let bytes = if len == -1 {
+        unsafe { CStr::from_ptr(p) }.to_bytes()
+    } else {
+        unsafe { slice::from_raw_parts(p.cast(), len as usize) }
+    };
+    if bytes.contains(&0) {
+        return Err(err);
+    }
+    std::str::from_utf8(bytes).map_err(|_| err)
+}
+export! {fn mongocrypt_setopt_kms_provider_aws(p:*mut Crypt,access:*const c_char,alen:i32,secret:*const c_char,slen:i32)->bool {
+    unsafe {option(p,|c|{
+        if c.providers.contains_key("aws"){return Err("aws kms provider already set");}
+        let creds=Credentials::new(text(access,alen,"invalid aws access key id")?,text(secret,slen,"invalid aws secret access key")?,None)?;
+        c.providers.insert("aws".into(),keys::Provider::Aws(Some(creds)));
+        Ok(())
+    })}
+}}
 export! {fn mongocrypt_setopt_key_expiration(p:*mut Crypt,ms:u64) -> bool {
     unsafe {option(p,|c| {c.ttl=Some(ms);Ok(())})}
 }}
@@ -170,7 +193,7 @@ export! {fn mongocrypt_setopt_kms_provider_local(p:*mut Crypt, key:*mut Binary) 
     unsafe {option(p,|c| {
         if c.providers.contains_key("local"){return Err("local kms provider already set");}
         let bytes=key.as_ref().ok_or("invalid key")?.read()?.try_into().map_err(|_|"local key must be 96 bytes")?;
-        c.providers.insert("local".into(),Key::new(bytes));
+        c.providers.insert("local".into(),keys::Provider::Local(Key::new(bytes)));
         Ok(())
     })}
 }}
@@ -272,7 +295,13 @@ input!(mongocrypt_ctx_setopt_key_encryption_key, set_kek);
 input!(mongocrypt_ctx_rewrap_many_datakey_init, rewrap);
 input!(mongocrypt_ctx_decrypt_init, auto);
 export! {fn mongocrypt_ctx_setopt_masterkey_local(p:*mut Ctx) -> bool {
-    unsafe {apply(p,|ctx|ctx.set_provider("local"))}
+    unsafe {apply(p,|ctx|ctx.set_provider(Master::local("local")))}
+}}
+export! {fn mongocrypt_ctx_setopt_masterkey_aws(p:*mut Ctx,region:*const c_char,rlen:i32,key:*const c_char,klen:i32)->bool {
+    unsafe{apply(p,|ctx|ctx.set_provider(Master::aws("aws",text(region,rlen,"invalid region")?,text(key,klen,"invalid cmk")?,None)?))}
+}}
+export! {fn mongocrypt_ctx_setopt_masterkey_aws_endpoint(p:*mut Ctx,endpoint:*const c_char,len:i32)->bool {
+    unsafe{apply(p,|ctx|ctx.set_endpoint(text(endpoint,len,"invalid AWS endpoint")?))}
 }}
 export! {fn mongocrypt_ctx_datakey_init(p:*mut Ctx) -> bool {
     unsafe {apply(p,Context::datakey)}

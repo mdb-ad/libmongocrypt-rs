@@ -1,6 +1,7 @@
 use crate::{
     Bytes, Id, Key, Result,
     automatic::Automatic,
+    aws::{self, Master},
     command::{AnalysisConfig, Command},
     crypto::Backend,
     keys::{self, Broker, Cache, Entry, Providers, Request},
@@ -92,7 +93,8 @@ struct Options {
     id: Option<Id>,
     names: Vec<String>,
     material: Option<Key>,
-    provider: Option<String>,
+    provider: Option<Master>,
+    endpoint: Option<String>,
 }
 
 pub struct Context {
@@ -260,17 +262,32 @@ impl Context {
         Ok(())
     }
     pub fn set_kek(&mut self, input: &[u8]) -> Result<()> {
-        self.set_provider(keys::provider(input)?)
+        self.set_provider(Master::parse(input)?)
     }
-    pub fn set_provider(&mut self, name: &str) -> Result<()> {
+    pub fn set_endpoint(&mut self, input: &str) -> Result<()> {
+        self.options()?;
+        let target = match &mut self.opts.provider {
+            Some(master) => &mut master.aws.as_mut().ok_or("endpoint prohibited")?.endpoint,
+            None => &mut self.opts.endpoint,
+        };
+        if target.is_some() {
+            return Err("already set masterkey endpoint");
+        }
+        *target = Some(aws::endpoint(input)?);
+        Ok(())
+    }
+    pub fn set_provider(&mut self, mut master: Master) -> Result<()> {
         self.options()?;
         if self.opts.provider.is_some() {
-            return Err("key encryption key already set");
+            return Err("master key already set");
         }
-        if !self.client.providers.contains_key(name) {
-            return Err("unconfigured KMS provider");
+        if let Some(endpoint) = self.opts.endpoint.take() {
+            let aws = master.aws.as_mut().ok_or("endpoint prohibited")?;
+            if aws.endpoint.replace(endpoint).is_some() {
+                return Err("already set masterkey endpoint");
+            }
         }
-        self.opts.provider = Some(name.to_owned());
+        self.opts.provider = Some(master);
         Ok(())
     }
     fn no_selector(&self) -> Result<()> {
@@ -522,8 +539,9 @@ impl Context {
         let kek = self
             .client
             .providers
-            .get(name)
-            .ok_or("unconfigured KMS provider")?;
+            .get(&name.name)
+            .ok_or("unconfigured KMS provider")?
+            .local()?;
         let key = if let Some(key) = self.opts.material.take() {
             key
         } else {
@@ -641,7 +659,7 @@ impl Context {
                 backend,
                 wrapped,
                 &self.opts.names,
-                self.opts.provider.as_deref().ok_or("master key required")?,
+                self.opts.provider.as_ref().ok_or("master key required")?,
             )?,
             Work::Rewrap => {
                 let mut docs = RawArrayBuf::new();
@@ -649,7 +667,7 @@ impl Context {
                     docs.push(entry.rewrap(
                         backend,
                         &self.client.providers,
-                        self.opts.provider.as_deref(),
+                        self.opts.provider.as_ref(),
                     )?);
                 }
                 Bytes::new(rawdoc! {"v":docs}.into_bytes())

@@ -1,0 +1,189 @@
+//! AWS configuration is immutable after init. On-demand credentials belong to
+//! one operation and are never stored in a key document or the client cache.
+use crate::{Result, keys};
+use bson::{RawDocument, RawDocumentBuf, cstr, rawdoc};
+use zeroize::Zeroizing;
+
+pub struct Credentials {
+    pub access: Zeroizing<String>,
+    pub secret: Zeroizing<String>,
+    pub token: Option<Zeroizing<String>>,
+}
+
+fn text(value: &str, error: &'static str) -> Result<Zeroizing<String>> {
+    if value.is_empty() || value.chars().any(char::is_control) {
+        return Err(error);
+    }
+    Ok(Zeroizing::new(value.to_owned()))
+}
+
+impl Credentials {
+    pub fn new(access: &str, secret: &str, token: Option<&str>) -> Result<Self> {
+        Ok(Self {
+            access: text(access, "invalid aws access key id")?,
+            secret: text(secret, "invalid aws secret access key")?,
+            token: token
+                .map(|s| text(s, "invalid aws session token"))
+                .transpose()?,
+        })
+    }
+    pub fn parse(doc: &RawDocument) -> Result<Self> {
+        for item in doc.iter() {
+            if !matches!(
+                item.map_err(|_| "invalid AWS credentials")?.0.as_str(),
+                "accessKeyId" | "secretAccessKey" | "sessionToken"
+            ) {
+                return Err("unexpected AWS credential field");
+            }
+        }
+        Self::new(
+            doc.get_str("accessKeyId")
+                .map_err(|_| "expected UTF-8 accessKeyId")?,
+            doc.get_str("secretAccessKey")
+                .map_err(|_| "expected UTF-8 secretAccessKey")?,
+            doc.get("sessionToken")
+                .map_err(|_| "invalid sessionToken")?
+                .map(|v| v.as_str().ok_or("expected UTF-8 sessionToken"))
+                .transpose()?,
+        )
+    }
+}
+
+pub fn endpoint(input: &str) -> Result<String> {
+    let invalid = "invalid AWS endpoint";
+    let input = input.strip_prefix("https://").unwrap_or(input);
+    let authority = input.strip_suffix('/').unwrap_or(input);
+    let host = if let Some((host, port)) = authority.split_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) == 0 {
+            return Err(invalid);
+        }
+        host
+    } else {
+        authority
+    };
+    if !host.contains('.')
+        || host.len() > 253
+        || host.split('.').any(|s| {
+            s.is_empty()
+                || s.len() > 63
+                || s.starts_with('-')
+                || s.ends_with('-')
+                || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+    {
+        return Err(invalid);
+    }
+    Ok(authority.to_owned())
+}
+
+#[derive(Clone)]
+pub struct Master {
+    pub name: String,
+    pub aws: Option<AwsKey>,
+}
+
+#[derive(Clone)]
+pub struct AwsKey {
+    pub region: String,
+    pub key: String,
+    pub endpoint: Option<String>,
+}
+
+impl Master {
+    pub fn local(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            aws: None,
+        }
+    }
+    pub fn aws(name: &str, region: &str, key: &str, endpoint: Option<String>) -> Result<Self> {
+        if region.is_empty()
+            || !region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("invalid region");
+        }
+        if key.is_empty()
+            || key
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '\\'))
+        {
+            return Err("invalid cmk");
+        }
+        Ok(Self {
+            name: name.into(),
+            aws: Some(AwsKey {
+                region: region.into(),
+                key: key.into(),
+                endpoint,
+            }),
+        })
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let doc = keys::document(bytes)?;
+        let name = doc.get_str("provider").map_err(|_| "expected provider")?;
+        if !keys::named(name, "aws") {
+            if !keys::named(name, "local") {
+                return Err("unsupported KMS provider");
+            }
+            if doc.iter().count() != 1 {
+                return Err("unexpected master key field");
+            }
+            return Ok(Self::local(name));
+        }
+        for item in doc.iter() {
+            if !matches!(
+                item.map_err(|_| "invalid masterKey")?.0.as_str(),
+                "provider" | "region" | "key" | "endpoint"
+            ) {
+                return Err("unexpected master key field");
+            }
+        }
+        let ep = doc
+            .get("endpoint")
+            .map_err(|_| "invalid AWS endpoint")?
+            .map(|v| endpoint(v.as_str().ok_or("invalid AWS endpoint")?))
+            .transpose()?;
+        Self::aws(
+            name,
+            doc.get_str("region").map_err(|_| "invalid region")?,
+            doc.get_str("key").map_err(|_| "invalid cmk")?,
+            ep,
+        )
+    }
+    pub fn document(&self) -> RawDocumentBuf {
+        let mut doc = rawdoc! {"provider":self.name.as_str()};
+        if let Some(aws) = &self.aws {
+            doc.append(cstr!("region"), aws.region.as_str());
+            doc.append(cstr!("key"), aws.key.as_str());
+            if let Some(ep) = &aws.endpoint {
+                doc.append(cstr!("endpoint"), ep.as_str());
+            }
+        }
+        doc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn named_master_roundtrip() {
+        let doc = rawdoc! {"provider":"aws:blue","region":"us-east-1","key":"alias/demo","endpoint":"kms.example.com:8443"};
+        assert_eq!(
+            Master::parse(doc.as_bytes()).unwrap().document().as_bytes(),
+            doc.as_bytes()
+        );
+        for bad in [
+            "user@kms.example.com",
+            "a.b:0",
+            "a.b:99999",
+            "kms.example.com/path",
+            "a.b\r\nx: injected",
+        ] {
+            assert!(endpoint(bad).is_err());
+        }
+        assert!(Credentials::new("id", "test", Some("token\nextra")).is_err());
+    }
+}

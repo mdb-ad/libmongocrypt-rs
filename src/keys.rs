@@ -1,4 +1,5 @@
-//! Local KMS, key documents, and the per-client key cache.
+//! KMS configuration, key documents, and the per-client key cache.
+use crate::aws::{Credentials, Master};
 use crate::{Bytes, Id, Key, Result, crypto::Backend};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bson::{
@@ -13,7 +14,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub type Providers = HashMap<String, Key>;
+pub enum Provider {
+    Local(Key),
+    Aws(Option<Credentials>),
+}
+impl Provider {
+    pub fn local(&self) -> Result<&Key> {
+        match self {
+            Self::Local(k) => Ok(k),
+            Self::Aws(_) => Err("expected local provider"),
+        }
+    }
+}
+pub type Providers = HashMap<String, Provider>;
 const BAD: &str = "invalid key document";
 
 pub fn document(bytes: &[u8]) -> Result<&RawDocument> {
@@ -28,27 +41,36 @@ pub fn document(bytes: &[u8]) -> Result<&RawDocument> {
     Ok(doc)
 }
 
-fn local(name: &str) -> Result<()> {
-    if name == "local"
-        || name.strip_prefix("local:").is_some_and(|s| {
-            !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+pub fn named(name: &str, provider: &str) -> bool {
+    name == provider
+        || name.split_once(':').is_some_and(|(prefix, s)| {
+            prefix == provider && {
+                !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            }
         })
-    {
-        Ok(())
-    } else {
-        Err("only local KMS providers are supported")
-    }
 }
 
 pub fn providers(bytes: &[u8]) -> Result<Providers> {
     let mut result = Providers::new();
     for item in document(bytes)?.iter() {
         let (name, value) = item.map_err(|_| "invalid KMS provider")?;
-        local(name.as_str())?;
         let doc = value
             .as_document()
             .ok_or("expected KMS provider document")?;
-        if document(doc.as_bytes())?.iter().count() != 1 {
+        let doc = document(doc.as_bytes())?;
+        if named(name.as_str(), "aws") {
+            let creds = if doc.iter().next().is_none() && name.as_str() == "aws" {
+                None
+            } else {
+                Some(Credentials::parse(doc)?)
+            };
+            result.insert(name.to_string(), Provider::Aws(creds));
+            continue;
+        }
+        if !named(name.as_str(), "local") {
+            return Err("unsupported KMS provider");
+        }
+        if doc.iter().count() != 1 {
             return Err("expected only local key");
         }
         let mut key = Key::new([0; 96]);
@@ -61,19 +83,9 @@ pub fn providers(bytes: &[u8]) -> Result<Providers> {
             }
             _ => return Err(err),
         }
-        result.insert(name.to_string(), key);
+        result.insert(name.to_string(), Provider::Local(key));
     }
     Ok(result)
-}
-
-pub fn provider(bytes: &[u8]) -> Result<&str> {
-    let doc = document(bytes)?;
-    if doc.iter().count() != 1 {
-        return Err("unexpected master key field");
-    }
-    let name = doc.get_str("provider").map_err(|_| "expected provider")?;
-    local(name)?;
-    Ok(name)
 }
 
 fn uuid(id: Id) -> Binary {
@@ -94,7 +106,7 @@ pub fn create(
     backend: &Backend,
     wrapped: Binary,
     names: &[String],
-    provider: &str,
+    master: &Master,
 ) -> Result<Bytes> {
     let mut id = [0; 16];
     backend.random(&mut id)?;
@@ -116,7 +128,7 @@ pub fn create(
     doc.append(cstr!("creationDate"), now);
     doc.append(cstr!("updateDate"), now);
     doc.append(cstr!("status"), 0);
-    doc.append(cstr!("masterKey"), rawdoc! {"provider":provider});
+    doc.append(cstr!("masterKey"), master.document());
     Ok(Bytes::new(doc.into_bytes()))
 }
 
@@ -125,7 +137,7 @@ pub struct Entry {
     pub id: Id,
     pub aliases: Vec<String>,
     pub key: Arc<Key>,
-    pub provider: String,
+    pub master: Master,
 }
 
 impl Entry {
@@ -137,8 +149,11 @@ impl Entry {
         }
         let id = uuid.bytes.try_into().map_err(|_| BAD)?;
         let master = doc.get_document("masterKey").map_err(|_| BAD)?;
-        let provider = provider(master.as_bytes())?;
-        let kek = providers.get(provider).ok_or("unconfigured KMS provider")?;
+        let master = Master::parse(master.as_bytes())?;
+        let kek = providers
+            .get(&master.name)
+            .ok_or("unconfigured KMS provider")?
+            .local()?;
         for name in ["creationDate", "updateDate"] {
             doc.get_datetime(name).map_err(|_| BAD)?;
         }
@@ -163,7 +178,7 @@ impl Entry {
             id,
             aliases,
             key,
-            provider: provider.to_owned(),
+            master,
         })
     }
 
@@ -171,12 +186,15 @@ impl Entry {
         &self,
         backend: &Backend,
         providers: &Providers,
-        target: Option<&str>,
+        target: Option<&Master>,
     ) -> Result<RawDocumentBuf> {
-        let name = target.unwrap_or(&self.provider);
-        let kek = providers.get(name).ok_or("unconfigured KMS provider")?;
+        let master = target.unwrap_or(&self.master);
+        let kek = providers
+            .get(&master.name)
+            .ok_or("unconfigured KMS provider")?
+            .local()?;
         let material = wrap(backend, kek, &self.key)?;
-        Ok(rawdoc! {"keyMaterial":material,"masterKey":{"provider":name},"_id":uuid(self.id)})
+        Ok(rawdoc! {"keyMaterial":material,"masterKey":master.document(),"_id":uuid(self.id)})
     }
 
     fn intersects(&self, other: &Self) -> bool {
@@ -331,8 +349,13 @@ mod tests {
         ))
         .unwrap();
         let backend = Backend::default();
-        let providers = Providers::from([("local".into(), Key::new([3; 96]))]);
-        let wrapped = wrap(&backend, &providers["local"], &Key::new([1; 96])).unwrap();
+        let providers = Providers::from([("local".into(), Provider::Local(Key::new([3; 96])))]);
+        let wrapped = wrap(
+            &backend,
+            providers["local"].local().unwrap(),
+            &Key::new([1; 96]),
+        )
+        .unwrap();
         let entry = |v: &Value| {
             let names: RawArrayBuf = aliases(v).into_iter().collect();
             let doc = rawdoc! {"_id":uuid(id(v)),"keyAltNames":names,"masterKey":{"provider":"local"},
@@ -389,7 +412,7 @@ mod tests {
                 id: [8; 16],
                 aliases: vec!["x".into()],
                 key: Arc::new(Key::new([1; 96])),
-                provider: "local".into(),
+                master: Master::local("local"),
             },
             start,
         );
