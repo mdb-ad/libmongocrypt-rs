@@ -30,7 +30,7 @@ Use `specifications/source/client-side-encryption/{client-side-encryption.md,tes
 
 ## Delivery order and exit gates
 
-**Ordering update:** the local-key portion of stage 5 followed stage 3. `local_qe.py` covers MongoDB 8.0 and `local_text.py` covers text on 9.0. Stage 4 includes AWS, Azure and GCP. GCP and AWS passed live integration. Azure passes offline but its live fixture reports an issuer mismatch on both images. Remaining stage 4 work includes the Azure retest and KMIP. See `COMPATIBILITY.md` for boundaries.
+**Ordering update:** the local-key portion of stage 5 followed stage 3. `local_qe.py` covers MongoDB 8.0 and `local_text.py` covers text on 9.0. Stage 4 implements AWS, Azure, GCP and KMIP. GCP and AWS passed live integration. Both KMIP modes passed with the local Evergreen server. Azure retesting is deferred to online Evergreen. See `COMPATIBILITY.md` for boundaries.
 
 | Stage | Implement | Evidence required to exit |
 | --- | --- | --- |

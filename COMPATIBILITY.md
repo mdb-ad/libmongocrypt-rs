@@ -103,6 +103,32 @@ checks two concurrent contexts. The Rust cache additionally separates scopes wit
 provider. Non-success OAuth and key responses retain selected protocol codes rather than
 echoing arbitrary response bodies, so full error-message parity is not claimed.
 
+## KMIP audit
+
+`kmip_probe.py` reads the TTLV arrays from the pinned `test/test-mongocrypt-kms-ctx.c`.
+It compares Register, Create, Activate, Get, Encrypt and Decrypt requests, including
+the IV/ciphertext split. Only the fresh Register secret is masked; the ID fields of
+independent activation and encryption fixtures are adjusted to the Create reply's ID.
+Both libraries agree on split-feed byte counts, supplied identifiers, named providers,
+endpoint precedence, on-demand configuration, operation failures, invalid lengths and
+non-retryable network errors. The [verification notes](verification/README.md) cover
+the bounded Kani and TLC checks.
+
+The local `drivers-evergreen-tools` PyKMIP server ran over mutual TLS alongside a
+disposable MongoDB 9.0.9 replica set. The native C and Rust drivers passed all eight
+combinations of driver, library image and delegated mode. The PyMongo trial exercised
+the bundled C and Rust libraries against the same vault, with eight data keys across
+both wrapping modes and both supplied and generated identifiers. Rust rewrapped the
+vault through local, KMIP and delegated named KMIP targets. Fresh clients decrypted
+the original ciphertext after each step, including a final read with C.
+
+Both original `kmipKMS` unified cases and three KMIP-only selections from `createDataKey`
+and `namedKMS-createDataKey` passed on both images. The KMIP/local corpus passed under
+local and remote schemas: 122 KMIP and 156 local fields, 77 deterministic matches,
+145 randomized round trips and 56 expected rejections per schema. The local fields
+overlap the other corpus runs. Results are stored under `build/kmip-{c,rust}.json`.
+The server is a local test implementation; these results do not cover every vendor's KMIP server.
+
 ## Local-key selection
 
 | JSON corpus | Files | Scenarios | Local only | Mixed | Remote only | Unspecified |

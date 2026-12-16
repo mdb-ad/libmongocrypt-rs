@@ -51,6 +51,21 @@ CORPUS_OAUTH=gcp build/py312/bin/python live_aws.py --corpus
 
 The live audit uses the Rust driver for `accessToken` cases because PyMongoCrypt 1.21.4 requires client credentials or a service account. If the supplied GCP token has expired, install `google-auth[requests]` in the test interpreter and run `FRESH_GCP_TOKEN=1 build/py312/bin/python live_aws.py --gcp` to request a new Cloud KMS-scoped fixture inside each worker. `CORPUS_OAUTH` accepts `azure`, `gcp` or both, in addition to the default AWS/local keys. The comparison reports shared failures as well as differences. **Live Azure success is pending:** the test vault rejected the issuer for both libraries (`AKV10032`). See [the audit](COMPATIBILITY.md).
 
+## KMIP (local Evergreen test server)
+
+`src/kmip.rs` writes and reads binary TTLV in safe Rust. Non-delegated keys use Register → Activate → Get, followed by local authenticated wrapping with the 96-byte SecretData. Delegated keys use Create → Activate → Encrypt and store the 16-byte IV followed by the ciphertext. A supplied `keyId` skips registration/creation and activation. Cold reads use Get or Decrypt, respectively. The master key's endpoint overrides the provider endpoint; the default port is 5696. The driver handles mutual TLS. As in pinned C, KMIP network failures do not trigger automatic retries.
+
+From `libmongocrypt-rs/` after staging with `python3 phase1.py`, use the Python environment from Phase 2. For live tests install the Evergreen server dependencies once and have the test CA, client and server PEMs in `../drivers-evergreen-tools/.evergreen/x509gen/`:
+
+```sh
+bash -c 'source ../drivers-evergreen-tools/.evergreen/csfle/activate-kmstlsvenv.sh'
+build/py312/bin/python kmip_probe.py     # public ABI, no server required
+build/py312/bin/python live_kmip.py      # PyMongo cross-reads, rewrap, unified cases and corpus
+build/py312/bin/python kmip_native.py    # C and Rust drivers, both images and modes
+```
+
+`live_kmip.py` uses the PyMongo unified runner described in [COMPATIBILITY.md](COMPATIBILITY.md). `kmip_native.py` builds the Rust smoke client with its optional `kmip` feature (OpenSSL TLS). `kmip_server.py` runs a private copy of Evergreen's `kms_kmip_server.py` and its seed database, using loopback and a temporary working directory. Neither cloud credentials nor a persistent database are needed.
+
 ## Shared-handle cache lifecycle
 
 Each key round reads one cache snapshot under the client mutex. Verified keys from a complete round are published together with one timestamp. Active contexts retain their key material when entries expire or an alias moves to another UUID. A zero TTL disables key expiry. On incomplete rounds Rust may issue an extra vault request compared with C; see the audit above.
@@ -144,7 +159,7 @@ Alternatively set `CRYPT_SHARED` to the absolute analyzer path. `phase3.py` runs
 
 `src/command.rs` implements namespace selection, schema precedence, cache and state transitions; `src/marking.rs` consumes CSFLE placeholders and resolves each key by UUID or alias. `src/shared.rs` loads `mongo_crypt_v1` and creates per-command analyzers. The driver-mediated `mongocryptd` path is tested with recorded and synthetic replies. See [verification/README.md](verification/README.md) for the TLA+ model and TLC run.
 
-**Compatibility boundary:** all 80 pinned public names are exported. Local, AWS, Azure and GCP provider paths are implemented. KMIP remains unsupported. Export parity does not establish full behavioral or platform compatibility.
+**Compatibility boundary:** all 80 pinned public names are exported. Local, AWS, Azure, GCP and KMIP provider paths are implemented. Export parity does not establish full behavioral or platform compatibility.
 
 ## Phase 2: driver integration
 
@@ -194,7 +209,7 @@ build/kani/bin/kani src/bounds.rs
 build/kani/bin/kani src/range_tree.rs
 ```
 
-On arm64 macOS, Kani 0.68.0 / CBMC 6.11.0 verified six loop-free length harnesses (120 checks and twelve cover goals), including the legacy indexed envelope's 64-bit length prefix and the variable metadata suffixes of tags 15 and 17. `src/range_tree.rs` independently verifies one minimum-cover traversal step for arbitrary aligned 128-bit blocks: skipping cannot discard a match, emitted blocks lie inside the query, and splitting yields disjoint children that exactly partition the parent. All three branches were reachable. The Rust property test checks actual insert-edge/query-cover intersections exhaustively on small domains. This is not an end-to-end proof of range queries, BSON parsing, cryptography or FFI.
+On arm64 macOS, Kani 0.68.0 / CBMC 6.11.0 verified seven loop-free length harnesses (134 checks and fourteen cover goals), including KMIP TTLV padding, the legacy indexed envelope's 64-bit length prefix and the variable metadata suffixes of tags 15 and 17. `src/range_tree.rs` independently verifies one minimum-cover traversal step for arbitrary aligned 128-bit blocks: skipping cannot discard a match, emitted blocks lie inside the query, and splitting yields disjoint children that exactly partition the parent. All three branches were reachable. The Rust property test checks actual insert-edge/query-cover intersections exhaustively on small domains. This is not an end-to-end proof of range queries, BSON parsing, cryptography or FFI.
 
 ## Phase 0 reference runner
 
