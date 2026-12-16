@@ -16,6 +16,7 @@ mod kms;
 mod kms_message;
 mod maintenance;
 mod marking;
+mod oauth;
 mod qe;
 mod qe_tokens;
 mod range;
