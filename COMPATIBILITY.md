@@ -217,12 +217,15 @@ scenarios, not the fraction of the library implemented.
 
 ## Reproduce from `libmongocrypt-rs/`
 
-Use the staged build and Python environment from the README, both local analyzers and
-server versions. Install the matching upstream runner under ignored `build/`:
+Build the sibling C reference first (`just build-libmongocrypt` from the workspace root).
+The live tests use MongoDB 8.0 and 9.0 under `../mongodb-binaries/` and matching
+`crypt_shared` images under `build/analyzer/lib/` and `build/analyzer9/lib/`.
+Stage the Rust library and install the matching upstream runner under ignored `build/`:
 
 ```sh
-build/py312/bin/python -m ensurepip
-build/py312/bin/python -m pip install pytest parameterized
+python3 phase1.py
+python3.12 -m venv build/py312
+build/py312/bin/python -m pip install 'pymongo[encryption]==4.20.3' 'pymongocrypt==1.21.4' pytest parameterized
 curl -fsSL https://files.pythonhosted.org/packages/source/p/pymongo/pymongo-4.20.3.tar.gz -o build/pymongo.tar.gz
 echo '2dc2e0ac5a1ee464889d22673c63942dcd5bc41ce231c7d5e29208efcc9ea450  build/pymongo.tar.gz' | shasum -a 256 -c -
 tar -xzf build/pymongo.tar.gz -C build pymongo-4.20.3/test
