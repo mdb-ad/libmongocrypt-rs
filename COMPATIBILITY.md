@@ -22,11 +22,52 @@ is incompatible with PyMongoCrypt's version parser; the Rust driver and direct p
   MongoDB 8.0.40 vault. Both native C and Rust drivers ran on the pinned and replacement
   libraries with dyld image checks. PyMongo exchanged ciphertext in both directions with
   bundled C 1.21.3 and Rust, including rewrap and cold decryption.
-* Live coverage uses the test environment's credentials and default AWS endpoint. Credential
-  refresh, alternate endpoints and fault injection were tested offline. This is not a full
-  run of the remote-provider specification corpus. AWS signing uses native kms-message crypto;
+* `aws_probe.py` also checks 14 exact option validation statuses, including missing credentials,
+  an empty named provider, unexpected fields, missing master key fields and malformed endpoints.
+  Alternate endpoints, on-demand credential delivery and fault injection use synthetic inputs.
+  AWS signing uses native kms-message crypto;
   custom signing hooks, unrestricted endpoint syntax and exact malformed-body diagnostics
   remain outside the verified set.
+
+### AWS unified and corpus audit
+
+Use `build/py312/bin/python live_aws.py --audit` after the runner setup below. Each peer
+has a fresh MongoDB 9.0.9 replica set with test commands enabled for timeout cases. The
+server starts before any test credentials are sourced. The runner populates credentials
+through in-memory fixture placeholders. Only fixed diagnostic categories are saved, never
+raw KMS responses, driver traces or credential values.
+
+| Selection | Both pass | Both skip | Both fail | Different outcomes |
+|---|---:|---:|---:|---:|
+| Original scenarios | 105 | 5 | 1 | 0 |
+| Provider-restricted variants | 14 | 0 | 0 | 0 |
+
+The run included valid and invalid temporary credentials and rewrap from `aws:name1`
+to `aws:name2`. The 119 passes measure driver scenarios, not the number of KMS calls.
+
+The original group consists of 110 AWS-only scenarios plus `localKMS` (which configures
+both AWS and local). PyMongo skips BSON Symbol, so `types/test_type=symbol` runs through
+the Rust driver with the pinned and staged libraries. The runner verifies that the vendored
+file is identical to the workspace file and that the intended test executed. Four aggregate
+and count scenarios have upstream `skipReason` directives (SERVER-39395 and SERVER-40829).
+The old-server QE collection test requires MongoDB 6.0–6.3. PyMongo lacks `mapReduce` and
+marks that case as an expected failure. `audit_probe.py` separately verifies the exact
+unsupported-command error through the ABI, outside the unified count.
+
+For mixed files, `aws_audit.py` removes unused Azure, GCP and KMIP provider registrations
+and selects 14 operations that only need AWS or local keys. The runner retains initial
+documents, operation arguments, event assertions and expected outcomes. These cases cover
+creation, aliases, custom material, no-match rewrap, named-provider rewrap, and errors in
+both decrypt and encrypt phases. They are provider-restricted variants, not full passes of
+the multi-provider files. Missing temporary or second-account fixtures are recorded as skips.
+
+`build/py312/bin/python live_aws.py --corpus` passed for both library images using each
+schema source. Each pass covers the same **278 distinct fields** (122 AWS, 156 local),
+excluding BSON Symbol and DBPointer because PyMongo converts those wire types. Of the 278,
+84 use automatic encryption, 138 use successful explicit encryption and 56 must reject
+explicit encryption and remain unchanged. All 77 deterministic ciphertexts matched the
+official encrypted fixture; all 145 randomized ciphertexts differed and decrypted to the
+expected values. Each whole document also round-tripped through automatic decryption.
 
 ## Local-key selection
 

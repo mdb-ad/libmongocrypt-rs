@@ -20,9 +20,16 @@ PYMONGOCRYPT_LIB="$PWD/install/lib/libmongocrypt.dylib" build/py312/bin/python m
 
 # Opt-in: calls Encrypt and Decrypt on the C driver test environment's existing AWS key
 build/py312/bin/python live_aws.py
+
+# Broader live checks using the upstream test runner prepared in COMPATIBILITY.md
+build/py312/bin/python live_aws.py --audit
+AUDIT_SPEC=awsTemporary build/py312/bin/python live_aws.py --audit
+build/py312/bin/python live_aws.py --corpus
 ```
 
 The live runner builds C and Rust driver clients, starts a disposable local MongoDB 8.0 replica set and sources the workspace `secrets-export.sh` only inside individual driver workers. PyMongo also exchanges ciphertext between library images and tests AWS → local → AWS rewrap with fresh clients. The test creates MongoDB data keys in the disposable vault, not AWS master keys. See [the audit](COMPATIBILITY.md) for the tested combinations and [the verification notes](verification/README.md) for the bounded protocol model.
+
+`--audit` and `--corpus` use separate MongoDB 9.0 replica sets per image by default. They record only scenario outcomes, fixed diagnostic categories and counts in `build/aws-*.json`. `--audit` includes the temporary-credential and second named AWS fixtures when available. It reports operations selected from mixed-provider files separately from original scenarios. `--corpus` uses the AWS and local key fixtures with both remote and local schemas.
 
 ## Shared-handle cache lifecycle
 
