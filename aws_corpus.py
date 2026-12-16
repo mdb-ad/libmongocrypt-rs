@@ -20,10 +20,12 @@ def load(name):
                            json_options=json_util.JSONOptions(tz_aware=False))
 
 
-def exercise(uri, aws, cloud=None):
-    providers = {**(cloud or {}), 'aws': aws, 'local': {'key': base64.b64decode(
+def exercise(uri, aws=None, cloud=None, *, kms_tls_options=None):
+    providers = {**(cloud or {}), 'local': {'key': base64.b64decode(
         'Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ'
         '5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk')}}
+    if aws is not None:
+        providers['aws'] = aws
     keys = {p: load('corpus-key-' + p) for p in providers}
     # PyMongo does not represent the deprecated BSON Symbol or DBPointer
     # wire types. Exclude them rather than counting converted values as tests.
@@ -44,11 +46,13 @@ def exercise(uri, aws, cloud=None):
             plain.db.coll.drop()
             coll = plain.db.create_collection('coll', validator={'$jsonSchema': schema})
             opts = AutoEncryptionOpts(providers, 'keyvault.datakeys', key_vault_client=plain,
+                                      kms_tls_options=kms_tls_options,
                                       schema_map={'db.coll': schema} if mode == 'local' else None,
                                       crypt_shared_lib_path=str(analyzer), crypt_shared_lib_required=True,
                                       mongocryptd_bypass_spawn=True)
             with MongoClient(uri, auto_encryption_opts=opts, timeoutMS=30000) as auto, \
-                    ClientEncryption(providers, 'keyvault.datakeys', plain, plain.codec_options) as enc:
+                    ClientEncryption(providers, 'keyvault.datakeys', plain, plain.codec_options,
+                                     kms_tls_options=kms_tls_options) as enc:
                 counts = Counter()
                 outgoing = deepcopy(original)
                 for name, case in fields.items():
