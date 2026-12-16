@@ -119,8 +119,17 @@ impl Context {
             if let Some(token) = token {
                 self.batch.tokens.insert(scope, token);
             } else {
-                let message =
-                    kms_message::authenticate(identity, &scope.domain, &self.client.backend)?;
+                let message = match kms_message::authenticate(
+                    identity,
+                    &scope.domain,
+                    &self.client.backend,
+                ) {
+                    Ok(message) => message,
+                    Err(e) => {
+                        self.detail = Some(e);
+                        return Err("OAuth request construction failed");
+                    }
+                };
                 let child = Child::request(
                     &master.name,
                     identity.authority()?,
@@ -152,7 +161,11 @@ impl Context {
                         .tokens
                         .get(&key.scope(&master.name)?)
                         .ok_or("authentication failed, no oauth token")?;
-                    let message = kms_message::cloud_key(key, token, encrypt, data)?;
+                    let message =
+                        kms_message::cloud_key(key, token, encrypt, data).map_err(|e| {
+                            self.detail = Some(e);
+                            "KMS request construction failed"
+                        })?;
                     let action = if encrypt {
                         Action::Encrypt
                     } else {

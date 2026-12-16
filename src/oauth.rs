@@ -80,14 +80,14 @@ impl Identity {
         }
         if keys::named(name, "gcp") {
             let email = required(doc, "email")?.to_owned();
-            let invalid = "expected binary or base64 privateKey";
+            let invalid = "expected UTF-8 or binary privateKey";
             let private_key = match doc.get("privateKey").map_err(|_| invalid)? {
                 Some(RawBsonRef::Binary(v)) => crate::Bytes::new(v.bytes.to_vec()),
                 Some(RawBsonRef::String(s)) => {
                     let mut bytes = crate::Bytes::new(vec![0; s.len()]);
                     let len = STANDARD
                         .decode_slice(s, &mut bytes)
-                        .map_err(|_| "unable to parse base64 privateKey")?;
+                        .map_err(|_| "unable to parse base64 from UTF-8 field privateKey")?;
                     bytes.truncate(len);
                     bytes
                 }

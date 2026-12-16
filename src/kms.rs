@@ -53,11 +53,42 @@ struct Exchange {
 struct Reply<'a> {
     #[serde(rename = "CiphertextBlob")]
     ciphertext_blob: Option<&'a str>,
-    #[serde(rename = "Plaintext", alias = "plaintext")]
+    #[serde(rename = "Plaintext")]
+    aws_plaintext: Option<&'a str>,
     plaintext: Option<&'a str>,
     ciphertext: Option<&'a str>,
     value: Option<&'a str>,
     access_token: Option<&'a str>,
+}
+
+fn cloud_error(body: &[u8]) -> String {
+    // A provider can include identifiers or secrets in an error description.
+    // Keep only the protocol code, never echo an arbitrary identity response.
+    #[derive(serde::Deserialize)]
+    struct OAuthError<'a> {
+        error: &'a str,
+    }
+    if let Ok(error) = serde_json::from_slice::<OAuthError>(body)
+        && matches!(
+            error.error,
+            "invalid_client"
+                | "invalid_grant"
+                | "invalid_request"
+                | "invalid_scope"
+                | "unauthorized_client"
+                | "unsupported_grant_type"
+        )
+    {
+        let minimal = format!("{{\"error\": \"{}\"}}", error.error);
+        if body == minimal.as_bytes() {
+            return format!("Response body=\n{minimal}");
+        }
+        return format!("OAuth error: {}", error.error);
+    }
+    if body.windows(8).any(|s| s == b"AKV10032") {
+        return "AKV10032: Invalid issuer.".into();
+    }
+    "Response body withheld.".into()
 }
 
 impl Exchange {
@@ -113,7 +144,7 @@ impl Exchange {
             let detail = if body.is_empty() {
                 "Empty body.".into()
             } else if !matches!(self.protocol, Protocol::Aws) {
-                "Response body withheld.".into()
+                cloud_error(&body)
             } else {
                 format!(
                     "Response body=\n{}",
@@ -135,7 +166,7 @@ impl Exchange {
                 return Ok(());
             }
             (Protocol::Aws, Action::Encrypt) => (reply.ciphertext_blob, "CiphertextBlob"),
-            (Protocol::Aws, Action::Decrypt) => (reply.plaintext, "Plaintext"),
+            (Protocol::Aws, Action::Decrypt) => (reply.aws_plaintext, "Plaintext"),
             (Protocol::Azure, _) => (reply.value, "value"),
             (Protocol::Gcp, Action::Encrypt) => (reply.ciphertext, "ciphertext"),
             (Protocol::Gcp, Action::Decrypt) => (reply.plaintext, "plaintext"),

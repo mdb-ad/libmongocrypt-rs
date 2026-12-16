@@ -345,7 +345,13 @@ fn param(s: &str) -> Result<Secret> {
     Secret::new(s, "invalid KMS request parameter")
 }
 
-fn request(provider: usize, build: impl FnOnce(KmsRequestOpt) -> KmsRequest) -> Result<Bytes> {
+type Message = std::result::Result<Bytes, String>;
+
+fn request(
+    provider: usize,
+    operation: &str,
+    build: impl FnOnce(KmsRequestOpt) -> KmsRequest,
+) -> Message {
     global_acquire()?;
     // SAFETY: options and request are local to this synchronous call. Check
     // construction errors before serialization, without echoing secret data.
@@ -353,7 +359,7 @@ fn request(provider: usize, build: impl FnOnce(KmsRequestOpt) -> KmsRequest) -> 
         let opt = kms_request_opt_new();
         if opt.is_null() {
             global_release();
-            return Err("kms_request_opt_new failed");
+            return Err("kms_request_opt_new failed".into());
         }
         kms_request_opt_set_connection_close(opt, true);
         let req = if kms_request_opt_set_provider(opt, provider) {
@@ -362,10 +368,23 @@ fn request(provider: usize, build: impl FnOnce(KmsRequestOpt) -> KmsRequest) -> 
             std::ptr::null_mut()
         };
         kms_request_opt_destroy(opt);
-        let result = if req.is_null() || !kms_request_get_error(req).is_null() {
-            Err("error constructing KMS message")
+        let result = if req.is_null() {
+            Err(format!("error constructing {operation} message"))
+        } else if let Some(error) = std::ptr::NonNull::new(kms_request_get_error(req).cast_mut()) {
+            // Only surface fixed diagnostics or identifier *names*, never
+            // a failed request, client secret or JWT signing input.
+            let detail = std::ffi::CStr::from_ptr(error.as_ptr()).to_string_lossy();
+            let safe = detail == "Failed to create GCP oauth request signature"
+                || detail.starts_with("Invalid character in ")
+                || detail.starts_with("Invalid Azure KMS identifier:")
+                || detail.starts_with("Invalid GCP KMS key identifier:");
+            if safe {
+                Err(format!("error constructing {operation} message: {detail}"))
+            } else {
+                Err(format!("error constructing {operation} message"))
+            }
         } else {
-            copy_message(kms_request_to_string(req))
+            copy_message(kms_request_to_string(req)).map_err(String::from)
         };
         if !req.is_null() {
             kms_request_destroy(req);
@@ -402,7 +421,7 @@ unsafe extern "C" fn rsa(
     .unwrap_or(false)
 }
 
-pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Result<Bytes> {
+pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Message {
     let hostname = param(host(identity.authority()?))?;
     match identity {
         Identity::Gcp {
@@ -413,7 +432,7 @@ pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Res
             let email = param(email)?;
             // SAFETY: options, callback and parameters all outlive the native
             // constructor. The private key is binary and length-delimited.
-            request(GCP, |opt| unsafe {
+            request(GCP, "KMS", |opt| unsafe {
                 if let Some(signer) = backend.rsa_signer() {
                     kms_request_opt_set_crypto_hook_sign_rsaes_pkcs1_v1_5(
                         opt,
@@ -432,7 +451,7 @@ pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Res
                 )
             })
         }
-        Identity::Bearer(_) => Err("unexpected OAuth request"),
+        Identity::Bearer(_) => Err("unexpected OAuth request".into()),
         Identity::Azure {
             tenant,
             client,
@@ -442,7 +461,7 @@ pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Res
             let scope = param(&format!("https%3A%2F%2F{domain}%2F.default"))?;
             let (tenant, client, secret) = (param(tenant)?, param(client)?, param(secret)?);
             // SAFETY: all strings remain live through request serialization.
-            request(AZURE, |opt| unsafe {
+            request(AZURE, "KMS", |opt| unsafe {
                 kms_azure_request_oauth_new(
                     hostname.as_ptr(),
                     scope.as_ptr(),
@@ -456,7 +475,7 @@ pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Res
     }
 }
 
-pub fn cloud_key(target: &CloudKey, token: &str, encrypt: bool, data: &[u8]) -> Result<Bytes> {
+pub fn cloud_key(target: &CloudKey, token: &str, encrypt: bool, data: &[u8]) -> Message {
     let hostname = param(host(target.authority()))?;
     let token = param(token)?;
     match target {
@@ -473,34 +492,42 @@ pub fn cloud_key(target: &CloudKey, token: &str, encrypt: bool, data: &[u8]) -> 
             let version = version.as_deref().map(param).transpose()?;
             // SAFETY: all inputs are live for the synchronous call; decrypt
             // addresses a CryptoKey, only encrypt may target a specific version.
-            request(GCP, |opt| unsafe {
+            request(
+                GCP,
                 if encrypt {
-                    kms_gcp_request_encrypt_new(
-                        hostname.as_ptr(),
-                        token.as_ptr(),
-                        project.as_ptr(),
-                        location.as_ptr(),
-                        ring.as_ptr(),
-                        key.as_ptr(),
-                        version.as_ref().map_or(std::ptr::null(), Secret::as_ptr),
-                        data.as_ptr(),
-                        data.len(),
-                        opt,
-                    )
+                    "GCP KMS encrypt"
                 } else {
-                    kms_gcp_request_decrypt_new(
-                        hostname.as_ptr(),
-                        token.as_ptr(),
-                        project.as_ptr(),
-                        location.as_ptr(),
-                        ring.as_ptr(),
-                        key.as_ptr(),
-                        data.as_ptr(),
-                        data.len(),
-                        opt,
-                    )
-                }
-            })
+                    "GCP KMS decrypt"
+                },
+                |opt| unsafe {
+                    if encrypt {
+                        kms_gcp_request_encrypt_new(
+                            hostname.as_ptr(),
+                            token.as_ptr(),
+                            project.as_ptr(),
+                            location.as_ptr(),
+                            ring.as_ptr(),
+                            key.as_ptr(),
+                            version.as_ref().map_or(std::ptr::null(), Secret::as_ptr),
+                            data.as_ptr(),
+                            data.len(),
+                            opt,
+                        )
+                    } else {
+                        kms_gcp_request_decrypt_new(
+                            hostname.as_ptr(),
+                            token.as_ptr(),
+                            project.as_ptr(),
+                            location.as_ptr(),
+                            ring.as_ptr(),
+                            key.as_ptr(),
+                            data.as_ptr(),
+                            data.len(),
+                            opt,
+                        )
+                    }
+                },
+            )
         }
         CloudKey::Azure { key, version, .. } => {
             let key = param(key)?;
@@ -511,17 +538,25 @@ pub fn cloud_key(target: &CloudKey, token: &str, encrypt: bool, data: &[u8]) -> 
                 kms_azure_request_unwrapkey_new
             };
             // SAFETY: input buffers outlive the request; null denotes no key version.
-            request(AZURE, |opt| unsafe {
-                f(
-                    hostname.as_ptr(),
-                    token.as_ptr(),
-                    key.as_ptr(),
-                    version.as_ref().map_or(std::ptr::null(), Secret::as_ptr),
-                    data.as_ptr(),
-                    data.len(),
-                    opt,
-                )
-            })
+            request(
+                AZURE,
+                if encrypt {
+                    "KMS wrapkey"
+                } else {
+                    "KMS unwrapkey"
+                },
+                |opt| unsafe {
+                    f(
+                        hostname.as_ptr(),
+                        token.as_ptr(),
+                        key.as_ptr(),
+                        version.as_ref().map_or(std::ptr::null(), Secret::as_ptr),
+                        data.as_ptr(),
+                        data.len(),
+                        opt,
+                    )
+                },
+            )
         }
     }
 }
