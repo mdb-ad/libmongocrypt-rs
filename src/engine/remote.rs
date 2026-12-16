@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     Id,
+    kmip::Op,
     kms::Action,
     kms_message,
     oauth::{Grant, Identity, Scope, Token},
@@ -18,6 +19,16 @@ pub(super) enum Job {
 }
 
 impl Job {
+    fn set_kmip_id(&mut self, id: String) -> Result<()> {
+        let (Self::Create(master, _) | Self::Rewrap(_, master, _)) = self else {
+            return Err("unexpected KMIP registration");
+        };
+        let Target::Kmip(key) = &mut master.target else {
+            return Err("expected KMIP master key");
+        };
+        key.id = Some(id);
+        Ok(())
+    }
     fn parts(&self) -> (&Master, bool, &[u8]) {
         match self {
             Self::Create(master, key) | Self::Rewrap(_, master, key) => (master, true, &key[..]),
@@ -152,6 +163,29 @@ impl Context {
         for job in std::mem::take(&mut self.batch.pending) {
             let (master, encrypt, data) = job.parts();
             let child = match (&master.target, self.provider(&master.name)?) {
+                (Target::Kmip(key), Provider::Kmip(default)) => {
+                    let endpoint = key.endpoint.as_deref().unwrap_or(default);
+                    let id = key.id.as_deref();
+                    let op = match (id, encrypt, key.delegated) {
+                        (None, false, _) => return Err("KMIP key malformed, no keyId present"),
+                        (None, true, false) => Op::Register,
+                        (None, true, true) => Op::Create,
+                        (Some(_), _, false) => Op::Get,
+                        (Some(_), true, true) => Op::Encrypt,
+                        (Some(_), false, true) => Op::Decrypt,
+                    };
+                    // The registered SecretData is a fresh KEK, never the DEK.
+                    let mut secret = Key::new([0; 96]);
+                    let input = match op {
+                        Op::Register => {
+                            self.client.backend.random(&mut secret[..])?;
+                            &secret[..]
+                        }
+                        Op::Encrypt | Op::Decrypt => data,
+                        _ => &[],
+                    };
+                    Child::kmip(&master.name, endpoint, op, id, input)?
+                }
                 (Target::Aws(_), Provider::Aws(creds)) => {
                     Child::new(master, creds, encrypt, data, self.client.retry)?
                 }
@@ -260,13 +294,46 @@ impl Context {
         let first = self.batch.jobs.first().ok_or("empty KMS batch")?;
         let decrypt = matches!(first.1, Job::Decrypt(_));
         // No cache publication or finalization until every response succeeded.
-        for (child, job) in std::mem::take(&mut self.batch.jobs) {
+        for (child, mut job) in std::mem::take(&mut self.batch.jobs) {
             let data = child.result().map_err(|msg| {
                 self.detail = Some(msg);
                 "KMS request failed"
             })?;
+            let data = match child.kmip_op()? {
+                Some(Op::Register | Op::Create) => {
+                    let id =
+                        std::str::from_utf8(&data).map_err(|_| "invalid KMIP UniqueIdentifier")?;
+                    job.set_kmip_id(id.to_owned())?;
+                    let endpoint = child.endpoint.to_str().map_err(|_| "invalid endpoint")?;
+                    let activate =
+                        Child::kmip(&job.parts().0.name, endpoint, Op::Activate, Some(id), &[])?;
+                    self.batch.jobs.push((Arc::new(activate), job));
+                    continue;
+                }
+                Some(Op::Activate) => {
+                    self.batch.pending.push(job);
+                    continue;
+                }
+                Some(Op::Get) => {
+                    let kek = Key::new(
+                        data.as_slice()
+                            .try_into()
+                            .map_err(|_| "KMIP SecretData must be 96 bytes")?,
+                    );
+                    let (_, encrypt, input) = job.parts();
+                    if encrypt {
+                        Bytes::new(self.client.backend.encrypt(&kek, &[], input, true)?)
+                    } else {
+                        self.client.backend.decrypt(&kek, &[], input)?
+                    }
+                }
+                _ => data,
+            };
             match job {
-                Job::Create(..) => self.work = Some(Work::Create(wrapped(data)?)),
+                Job::Create(master, _) => {
+                    self.opts.provider = Some(master);
+                    self.work = Some(Work::Create(wrapped(data)?));
+                }
                 Job::Decrypt(doc) => self.broker.store(doc.open(&data)?),
                 Job::Rewrap(id, master, _) => {
                     let Some(Work::Rewrap(docs)) = &mut self.work else {
@@ -275,6 +342,13 @@ impl Context {
                     docs.push(update(id, &master, wrapped(data)?));
                 }
             }
+        }
+        // Activation and final wrap/get use distinct driver-visible rounds.
+        if !self.batch.pending.is_empty() {
+            self.issue_keys()?;
+        }
+        if !self.batch.jobs.is_empty() {
+            return Ok(());
         }
         if decrypt {
             self.complete_keys()

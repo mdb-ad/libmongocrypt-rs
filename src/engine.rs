@@ -657,6 +657,14 @@ impl Context {
         )?;
         if !doc.master.is_local() {
             self.provider(&doc.master.name)?;
+            if let provider::Target::Kmip(key) = &doc.master.target {
+                if key.id.is_none() {
+                    return Err("KMIP key malformed, no keyId present");
+                }
+                if key.delegated && doc.wrapped.len() < 16 {
+                    return Err("Error getting IV from key material");
+                }
+            }
             self.batch.pending.push(Job::Decrypt(doc));
         } else {
             let kek = self

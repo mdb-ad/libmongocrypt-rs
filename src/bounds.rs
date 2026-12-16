@@ -27,7 +27,7 @@ fn ttlv_size_is_exact() {
             kani::cover!(total == 16 && declared == 1);
         }
         None => {
-            assert!((available as u64) < ((required+7)&!7));
+            assert!((available as u64) < ((required + 7) & !7));
             kani::cover!(available == 9 && declared == 1);
         }
     }

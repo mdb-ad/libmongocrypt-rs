@@ -189,6 +189,9 @@ pub struct Parser {
 }
 
 impl Parser {
+    pub fn op(&self) -> Op {
+        self.op
+    }
     pub fn new(op: Op) -> Self {
         Self {
             op,

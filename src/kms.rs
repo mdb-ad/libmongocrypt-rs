@@ -1,7 +1,7 @@
-//! One driver-owned HTTP exchange per child. The parent holds stable Arc
+//! One driver-owned HTTP or KMIP exchange per child. The parent holds stable Arc
 //! allocations until kms_done; each child serializes only its own parser.
 use crate::{
-    Bytes, Result,
+    Bytes, Result, kmip,
     kms_message::{Parser, Signing, sign},
     provider::{Credentials, Master, Target},
 };
@@ -38,14 +38,21 @@ pub enum Action {
     Decrypt,
 }
 
+enum Decoder {
+    Http {
+        parser: Parser,
+        protocol: Protocol,
+        action: Action,
+    },
+    Kmip(kmip::Parser),
+}
+
 struct Exchange {
     state: State,
-    parser: Parser,
+    decoder: Decoder,
     attempts: u32,
     delay: i64,
     retry: bool,
-    protocol: Protocol,
-    action: Action,
     received: usize,
 }
 
@@ -97,7 +104,10 @@ impl Exchange {
         getrandom::fill(&mut bytes).map_err(|_| "randomness unavailable")?;
         self.delay = 1 + i64::from(u32::from_ne_bytes(bytes) % (200_000 << self.attempts));
         self.attempts += 1;
-        self.parser = Parser::new()?;
+        let Decoder::Http { parser, .. } = &mut self.decoder else {
+            return Err("KMIP requests cannot be retried");
+        };
+        *parser = Parser::new()?;
         self.received = 0;
         self.state = State::Retry;
         Ok(())
@@ -113,17 +123,30 @@ impl Exchange {
             }
             return Ok(self.retry()?);
         };
+        let (parser, protocol, action) = match &mut self.decoder {
+            Decoder::Kmip(parser) => {
+                if let Some(result) = parser.feed(bytes)? {
+                    self.state = State::Complete(result);
+                }
+                return Ok(());
+            }
+            Decoder::Http {
+                parser,
+                protocol,
+                action,
+            } => (parser, *protocol, *action),
+        };
         self.received = self
             .received
             .checked_add(bytes.len())
             .filter(|n| *n <= 16 * 1024 * 1024)
             .ok_or("KMS response too large")?;
-        let Some((status, body)) = self.parser.feed(bytes)? else {
+        let Some((status, body)) = parser.feed(bytes)? else {
             return Ok(());
         };
         if status != 200 {
             let retryable = self.retry
-                && match self.protocol {
+                && match protocol {
                     Protocol::Aws => matches!(status, 408 | 429 | 500 | 502 | 503 | 509),
                     Protocol::Azure => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
                     Protocol::Gcp => matches!(status, 408 | 429 | 500..=599),
@@ -143,7 +166,7 @@ impl Exchange {
             };
             let detail = if body.is_empty() {
                 "Empty body.".into()
-            } else if !matches!(self.protocol, Protocol::Aws) {
+            } else if !matches!(protocol, Protocol::Aws) {
                 cloud_error(&body)
             } else {
                 format!(
@@ -157,7 +180,7 @@ impl Exchange {
         // material. Do not include it in diagnostics or create JSON value trees.
         let reply: Reply =
             serde_json::from_slice(&body).map_err(|_| "Error parsing JSON in KMS response")?;
-        let (value, field) = match (self.protocol, self.action) {
+        let (value, field) = match (protocol, action) {
             (_, Action::Auth) => {
                 if reply.access_token.is_none() {
                     return Err("Invalid KMS response. KMS JSON response does not include field 'access_token'. HTTP status=200.".into());
@@ -175,7 +198,7 @@ impl Exchange {
             format!("KMS JSON response does not include field '{field}'. HTTP status=200.")
         })?;
         let mut decoded = Bytes::new(vec![0; value.len()]);
-        let codec = if matches!(self.protocol, Protocol::Azure) {
+        let codec = if matches!(protocol, Protocol::Azure) {
             if value.ends_with('=') {
                 URL_SAFE
             } else {
@@ -243,9 +266,58 @@ impl Child {
         action: Action,
         retry: bool,
     ) -> Result<Self> {
+        Self::build(
+            provider,
+            authority,
+            message,
+            Decoder::Http {
+                parser: Parser::new()?,
+                protocol,
+                action,
+            },
+            retry,
+        )
+    }
+    pub fn kmip(
+        provider: &str,
+        authority: &str,
+        op: kmip::Op,
+        id: Option<&str>,
+        data: &[u8],
+    ) -> Result<Self> {
+        // KMIP requests, particularly Register/Create, are not retried by C.
+        Self::build(
+            provider,
+            authority,
+            op.request(id, data)?,
+            Decoder::Kmip(kmip::Parser::new(op)),
+            false,
+        )
+    }
+    pub fn kmip_op(&self) -> Result<Option<kmip::Op>> {
+        let exchange = self
+            .exchange
+            .lock()
+            .map_err(|_| "KMS exchange unavailable")?;
+        Ok(match &exchange.decoder {
+            Decoder::Kmip(parser) => Some(parser.op()),
+            Decoder::Http { .. } => None,
+        })
+    }
+    fn build(
+        provider: &str,
+        authority: &str,
+        message: Bytes,
+        decoder: Decoder,
+        retry: bool,
+    ) -> Result<Self> {
         let mut endpoint = authority.to_owned();
         if !endpoint.contains(':') {
-            endpoint.push_str(":443");
+            endpoint.push_str(if matches!(decoder, Decoder::Kmip(_)) {
+                ":5696"
+            } else {
+                ":443"
+            });
         }
         Ok(Self {
             provider: CString::new(provider).map_err(|_| "invalid provider")?,
@@ -253,12 +325,10 @@ impl Child {
             message,
             exchange: Mutex::new(Exchange {
                 state: State::Pending,
-                parser: Parser::new()?,
+                decoder,
                 attempts: 0,
                 delay: 0,
                 retry,
-                action,
-                protocol,
                 received: 0,
             }),
         })
@@ -278,7 +348,10 @@ impl Child {
             return 0;
         };
         if matches!(e.state, State::Active) {
-            e.parser.needed()
+            match &e.decoder {
+                Decoder::Http { parser, .. } => parser.needed(),
+                Decoder::Kmip(parser) => parser.needed(),
+            }
         } else {
             0
         }
