@@ -6,6 +6,9 @@ publish = false
 
 [workspace]
 
+[features]
+kmip = ["mongodb/openssl-tls"]
+
 [dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

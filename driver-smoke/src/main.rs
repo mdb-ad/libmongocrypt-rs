@@ -13,14 +13,17 @@ use mongocrypt::ctx::Algorithm;
 use mongodb::{
     Client, Namespace,
     bson::{Binary, RawBson, doc},
-    client_encryption::{AwsMasterKey, ClientEncryption, LocalMasterKey, MasterKey},
+    client_encryption::{AwsMasterKey, ClientEncryption, KmipMasterKey, LocalMasterKey, MasterKey},
+    options::TlsOptions,
 };
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let aws = args.next().as_deref() == Some("--aws");
-    let uri = if aws {
+    let mode = args.next();
+    let aws = mode.as_deref() == Some("--aws");
+    let kmip = mode.as_deref() == Some("--kmip");
+    let uri = if aws || kmip {
         args.next().expect("expected disposable replica set URI")
     } else {
         std::env::var("MONGO_URI")
@@ -35,7 +38,29 @@ async fn main() {
         .await
         .expect("ping failed");
 
-    let (provider, config, master) = if aws {
+    let mut tls = None;
+    let (provider, config, master) = if kmip {
+        let endpoint = args.next().expect("expected KMIP endpoint");
+        tls = Some(
+            TlsOptions::builder()
+                .ca_file_path(std::path::PathBuf::from(args.next().expect("expected CA")))
+                .cert_key_file_path(std::path::PathBuf::from(
+                    args.next().expect("expected client PEM"),
+                ))
+                .build(),
+        );
+        let delegated = args
+            .next()
+            .expect("expected KMIP mode")
+            .parse::<bool>()
+            .unwrap();
+        let key = KmipMasterKey::builder().delegated(delegated).build();
+        (
+            mongocrypt::ctx::KmsProvider::kmip(),
+            doc! {"endpoint":endpoint},
+            MasterKey::Kmip(key),
+        )
+    } else if aws {
         let access = std::env::var("MONGOC_TEST_AWS_ACCESS_KEY_ID")
             .or_else(|_| std::env::var("FLE_AWS_KEY"))
             .expect("AWS test key ID");
@@ -71,7 +96,7 @@ async fn main() {
     let client_encryption = ClientEncryption::new(
         client.clone(),
         Namespace::new("driver_smoke", "key_vault"),
-        [(provider, config, None)],
+        [(provider, config, tls)],
     )
     .expect("failed to build ClientEncryption");
 

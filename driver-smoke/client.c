@@ -15,10 +15,11 @@
 
 int main(int argc, char **argv) {
     const bool aws = argc == 4 && strcmp(argv[1], "--aws") == 0;
-    if (!aws && argc != 1) return 2;
+    const bool kmip = argc == 7 && strcmp(argv[1], "--kmip") == 0;
+    if (!aws && !kmip && argc != 1) return 2;
     mongoc_init();
     bson_error_t err = {0};
-    mongoc_client_t *client = mongoc_client_new(aws ? argv[2] : "mongodb://localhost:27017/?directConnection=true");
+    mongoc_client_t *client = mongoc_client_new((aws || kmip) ? argv[2] : "mongodb://localhost:27017/?directConnection=true");
     CHECK(client);
     uint8_t local[96] = {0};
     bson_t *providers = BCON_NEW("local", "{", "key", BCON_BIN(BSON_SUBTYPE_BINARY, local, sizeof local), "}");
@@ -39,6 +40,13 @@ int main(int argc, char **argv) {
         CHECK(bson_append_document_end(providers, &config));
     }
     mongoc_client_encryption_opts_t *cfg = mongoc_client_encryption_opts_new();
+    if (kmip) {
+        BCON_APPEND(providers, "kmip", "{", "endpoint", BCON_UTF8(argv[3]), "}");
+        bson_t *tls = BCON_NEW("kmip", "{", "tlsCAFile", BCON_UTF8(argv[4]),
+                               "tlsCertificateKeyFile", BCON_UTF8(argv[5]), "}");
+        mongoc_client_encryption_opts_set_tls_opts(cfg, tls);
+        bson_destroy(tls);
+    }
     mongoc_client_encryption_opts_set_keyvault_client(cfg, client);
     mongoc_client_encryption_opts_set_keyvault_namespace(cfg, "driver_smoke", "key_vault");
     mongoc_client_encryption_opts_set_kms_providers(cfg, providers);
@@ -57,7 +65,13 @@ int main(int argc, char **argv) {
         mongoc_client_encryption_datakey_opts_set_masterkey(dk, master);
         bson_destroy(master);
     }
-    CHECK(mongoc_client_encryption_create_datakey(enc, aws ? "aws" : "local", dk, &id, &err));
+    if (kmip) {
+        bson_t *master = BCON_NEW("delegated", BCON_BOOL(strcmp(argv[6], "true") == 0));
+        mongoc_client_encryption_datakey_opts_set_masterkey(dk, master);
+        bson_destroy(master);
+    }
+    const char *provider = kmip ? "kmip" : (aws ? "aws" : "local");
+    CHECK(mongoc_client_encryption_create_datakey(enc, provider, dk, &id, &err));
     bson_value_t plain = {.value_type = BSON_TYPE_INT32, .value.v_int32 = -42};
     mongoc_client_encryption_encrypt_opts_t *opts = mongoc_client_encryption_encrypt_opts_new();
     mongoc_client_encryption_encrypt_opts_set_keyaltname(opts, name);

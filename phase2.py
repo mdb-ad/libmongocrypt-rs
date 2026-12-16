@@ -9,10 +9,10 @@ def run(*cmd, **env):
     subprocess.run(cmd, cwd=ROOT, env={**os.environ, **env}, check=True)
 
 
-def driver(exe, prefix):
+def driver(exe, prefix, *args):
     env = dict(os.environ, DYLD_PRINT_LIBRARIES='1')
     env[SEARCH] = os.pathsep.join(map(str, [prefix / 'lib', BSON / 'lib']))
-    p = subprocess.run([exe], env=env, text=True, stderr=subprocess.PIPE, timeout=60)
+    p = subprocess.run([exe, *args], env=env, text=True, stderr=subprocess.PIPE, timeout=60)
     expected = str((prefix / 'lib' / LIB).resolve())
     images = [line for line in p.stderr.splitlines() if '/libmongocrypt.' in line and line.endswith('.dylib')]
     if p.returncode or len(images) != 1 or not images[0].endswith(expected):
