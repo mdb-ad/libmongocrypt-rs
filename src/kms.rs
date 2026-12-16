@@ -2,10 +2,13 @@
 //! allocations until kms_done; each child serializes only its own parser.
 use crate::{
     Bytes, Result,
-    aws::{Credentials, Master},
     kms_message::{Parser, Signing, sign},
+    provider::{Credentials, Master, Target},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
+};
 use std::{ffi::CString, sync::Mutex};
 
 pub struct Child {
@@ -22,21 +25,37 @@ enum State {
     Complete(Bytes),
     Failed(String),
 }
+#[derive(Clone, Copy)]
+pub enum Protocol {
+    Aws,
+    Azure,
+}
+#[derive(Clone, Copy)]
+pub enum Action {
+    Auth,
+    Encrypt,
+    Decrypt,
+}
+
 struct Exchange {
     state: State,
     parser: Parser,
     attempts: u32,
     delay: i64,
     retry: bool,
-    encrypt: bool,
+    protocol: Protocol,
+    action: Action,
     received: usize,
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "PascalCase")]
 struct Reply<'a> {
+    #[serde(rename = "CiphertextBlob")]
     ciphertext_blob: Option<&'a str>,
+    #[serde(rename = "Plaintext")]
     plaintext: Option<&'a str>,
+    value: Option<&'a str>,
+    access_token: Option<&'a str>,
 }
 
 impl Exchange {
@@ -70,7 +89,11 @@ impl Exchange {
             return Ok(());
         };
         if status != 200 {
-            let retryable = self.retry && matches!(status, 408 | 429 | 500 | 502 | 503 | 509);
+            let retryable = self.retry
+                && match self.protocol {
+                    Protocol::Aws => matches!(status, 408 | 429 | 500 | 502 | 503 | 509),
+                    Protocol::Azure => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
+                };
             if retryable && self.attempts < 3 {
                 return Ok(self.retry()?);
             }
@@ -86,6 +109,8 @@ impl Exchange {
             };
             let detail = if body.is_empty() {
                 "Empty body.".into()
+            } else if !matches!(self.protocol, Protocol::Aws) {
+                "Response body withheld.".into()
             } else {
                 format!(
                     "Response body=\n{}",
@@ -98,16 +123,32 @@ impl Exchange {
         // material. Do not include it in diagnostics or create JSON value trees.
         let reply: Reply =
             serde_json::from_slice(&body).map_err(|_| "Error parsing JSON in KMS response")?;
-        let (value, field) = if self.encrypt {
-            (reply.ciphertext_blob, "CiphertextBlob")
-        } else {
-            (reply.plaintext, "Plaintext")
+        let (value, field) = match (self.protocol, self.action) {
+            (_, Action::Auth) => {
+                if reply.access_token.is_none() {
+                    return Err("Invalid KMS response. KMS JSON response does not include field 'access_token'. HTTP status=200.".into());
+                }
+                self.state = State::Complete(body);
+                return Ok(());
+            }
+            (Protocol::Aws, Action::Encrypt) => (reply.ciphertext_blob, "CiphertextBlob"),
+            (Protocol::Aws, Action::Decrypt) => (reply.plaintext, "Plaintext"),
+            (Protocol::Azure, _) => (reply.value, "value"),
         };
         let value = value.ok_or_else(|| {
             format!("KMS JSON response does not include field '{field}'. HTTP status=200.")
         })?;
         let mut decoded = Bytes::new(vec![0; value.len()]);
-        let n = STANDARD
+        let codec = if matches!(self.protocol, Protocol::Azure) {
+            if value.ends_with('=') {
+                URL_SAFE
+            } else {
+                URL_SAFE_NO_PAD
+            }
+        } else {
+            STANDARD
+        };
+        let n = codec
             .decode_slice(value, &mut decoded)
             .map_err(|_| "Failed to base64 decode response. HTTP status=200.")?;
         decoded.truncate(n);
@@ -124,14 +165,13 @@ impl Child {
         data: &[u8],
         retry: bool,
     ) -> Result<Self> {
-        let key = master.aws.as_ref().ok_or("expected AWS master key")?;
+        let Target::Aws(key) = &master.target else {
+            return Err("expected AWS master key");
+        };
         let host = key.endpoint.as_deref();
-        let mut endpoint = host
+        let endpoint = host
             .map(str::to_owned)
             .unwrap_or_else(|| format!("kms.{}.amazonaws.com", key.region));
-        if !endpoint.contains(':') {
-            endpoint.push_str(":443");
-        }
         // Match the C driver's distinct custom Host handling for Encrypt and Decrypt.
         let host = if encrypt {
             host.map(|h| h.split(':').next().unwrap_or(h))
@@ -145,19 +185,44 @@ impl Child {
             region: &key.region,
             host,
         };
-        let parser = Parser::new()?;
         let message = sign(options, encrypt.then_some(key.key.as_str()), data)?;
+        Self::request(
+            &master.name,
+            &endpoint,
+            message,
+            Protocol::Aws,
+            if encrypt {
+                Action::Encrypt
+            } else {
+                Action::Decrypt
+            },
+            retry,
+        )
+    }
+    pub fn request(
+        provider: &str,
+        authority: &str,
+        message: Bytes,
+        protocol: Protocol,
+        action: Action,
+        retry: bool,
+    ) -> Result<Self> {
+        let mut endpoint = authority.to_owned();
+        if !endpoint.contains(':') {
+            endpoint.push_str(":443");
+        }
         Ok(Self {
-            provider: CString::new(master.name.as_str()).map_err(|_| "invalid provider")?,
+            provider: CString::new(provider).map_err(|_| "invalid provider")?,
             endpoint: CString::new(endpoint).map_err(|_| "invalid endpoint")?,
             message,
             exchange: Mutex::new(Exchange {
                 state: State::Pending,
-                parser,
+                parser: Parser::new()?,
                 attempts: 0,
                 delay: 0,
                 retry,
-                encrypt,
+                action,
+                protocol,
                 received: 0,
             }),
         })

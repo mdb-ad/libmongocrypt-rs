@@ -19,7 +19,7 @@ fn entry(n: u8, alias: &str) -> Entry {
         id: [n; 16],
         key: Arc::new(Key::new([n; 96])),
         aliases: vec![alias.into()],
-        master: crate::aws::Master::local("local"),
+        master: crate::provider::Master::local("local"),
     }
 }
 

@@ -1,6 +1,9 @@
 //! KMS configuration, key documents, and the per-client key cache.
-use crate::aws::{Credentials, Master};
 use crate::{Bytes, Id, Key, Result, crypto::Backend};
+use crate::{
+    oauth,
+    provider::{Credentials, Master},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bson::{
     Binary, DateTime, RawDocument, cstr,
@@ -16,13 +19,18 @@ use std::{
 
 pub enum Provider {
     Local(Key),
-    Aws(Option<Credentials>),
+    Deferred,
+    Aws(Credentials),
+    Cloud(oauth::Identity),
 }
 impl Provider {
+    pub fn deferred(&self) -> bool {
+        matches!(self, Self::Deferred)
+    }
     pub fn local(&self) -> Result<&Key> {
         match self {
             Self::Local(k) => Ok(k),
-            Self::Aws(_) => Err("expected local provider"),
+            _ => Err("expected local provider"),
         }
     }
 }
@@ -58,21 +66,25 @@ pub fn providers(bytes: &[u8]) -> std::result::Result<Providers, String> {
             .as_document()
             .ok_or("expected KMS provider document")?;
         let doc = document(doc.as_bytes())?;
-        if named(name.as_str(), "aws") {
+        if named(name.as_str(), "aws") || oauth::supported(name.as_str()) {
             let creds = if doc.iter().next().is_none() {
-                if name.as_str() != "aws" {
+                if name.as_str().contains(':') {
                     return Err(format!(
                         "Unexpected empty document for named KMS provider: '{}'. On-demand credentials are not supported for named KMS providers.",
                         name.as_str()
                     ));
                 }
-                None
+                Provider::Deferred
             } else {
-                Some(Credentials::parse(doc).map_err(|e| {
-                    format!("Failed to parse KMS provider `{}`: {e}", name.as_str())
-                })?)
+                let parsed = if named(name.as_str(), "aws") {
+                    Credentials::parse(doc).map(Provider::Aws)
+                } else {
+                    oauth::Identity::parse(name.as_str(), doc).map(Provider::Cloud)
+                };
+                parsed
+                    .map_err(|e| format!("Failed to parse KMS provider `{}`: {e}", name.as_str()))?
             };
-            result.insert(name.to_string(), Provider::Aws(creds));
+            result.insert(name.to_string(), creds);
             continue;
         }
         if !named(name.as_str(), "local") {
@@ -182,7 +194,7 @@ impl KeyDocument {
         let wrapped = doc.get_binary("keyMaterial").map_err(|_| BAD)?;
         if wrapped.subtype != BinarySubtype::Generic
             || wrapped.bytes.is_empty()
-            || (master.aws.is_none() && wrapped.bytes.len() != 160)
+            || (master.is_local() && wrapped.bytes.len() != 160)
         {
             return Err(BAD.into());
         }

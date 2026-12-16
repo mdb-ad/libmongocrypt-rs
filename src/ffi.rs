@@ -5,11 +5,11 @@
 //! Views into context buffers are read-only and expire at context destruction.
 use crate::{
     Key, Result,
-    aws::{Credentials, Master},
     crypto::Backend,
     engine::{Client, Context},
     keys,
     kms::Child,
+    provider::{Credentials, Master},
 };
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -185,7 +185,7 @@ export! {fn mongocrypt_setopt_kms_provider_aws(p:*mut Crypt,access:*const c_char
     unsafe {option(p,|c|{
         if c.providers.contains_key("aws"){return Err("aws kms provider already set");}
         let creds=Credentials::new(text(access,alen,"invalid aws access key id")?,text(secret,slen,"invalid aws secret access key")?,None)?;
-        c.providers.insert("aws".into(),keys::Provider::Aws(Some(creds)));
+        c.providers.insert("aws".into(),keys::Provider::Aws(creds));
         Ok(())
     })}
 }}
@@ -213,7 +213,7 @@ export! {fn mongocrypt_init(p:*mut Crypt) -> bool {
     if c.status.0.is_some() {return false;}
     if c.initialized {return c.status.fail("already initialized");}
     if c.providers.is_empty() {return c.status.fail("no kms provider set");}
-    if !c.credentials_state && matches!(c.providers.get("aws"), Some(keys::Provider::Aws(None))){
+    if !c.credentials_state && c.providers.values().any(keys::Provider::deferred){
         return c.status.fail("on-demand credentials not enabled");
     }
     if let Some(name)=c.analysis.conflict(){

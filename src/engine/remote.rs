@@ -1,13 +1,37 @@
-//! Driver-managed AWS exchanges. A rewrap may require two distinct rounds:
-//! first decrypt all source keys, then encrypt under the target master key.
+//! Driver-managed remote exchanges. Each wrap or unwrap batch may first need
+//! an authentication round. Never dispatch a key job without its credentials.
 use super::*;
-use crate::Id;
+use crate::{
+    Id,
+    kms::{Action, Protocol},
+    kms_message,
+    oauth::{Grant, Identity, Scope, Token},
+    provider::Target,
+};
 use bson::spec::BinarySubtype;
+use std::{collections::HashMap, time::Instant};
 
 pub(super) enum Job {
-    Create,
+    Create(Master, Arc<Key>),
     Decrypt(KeyDocument),
-    Rewrap(Id, Master),
+    Rewrap(Id, Master, Arc<Key>),
+}
+
+impl Job {
+    fn parts(&self) -> (&Master, bool, &[u8]) {
+        match self {
+            Self::Create(master, key) | Self::Rewrap(_, master, key) => (master, true, &key[..]),
+            Self::Decrypt(doc) => (&doc.master, false, &doc.wrapped),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub(super) pending: Vec<Job>,
+    tokens: HashMap<Scope, Token>,
+    auth: Vec<(Scope, Arc<Child>)>,
+    jobs: Vec<(Arc<Child>, Job)>,
 }
 
 fn wrapped(data: crate::Bytes) -> Result<Binary> {
@@ -25,13 +49,18 @@ fn update(id: Id, master: &Master, material: Binary) -> RawDocumentBuf {
 }
 
 impl Context {
-    pub(super) fn needs_credentials(&self) -> bool {
-        self.credentials.is_none()
-            && matches!(self.client.providers.get("aws"), Some(Provider::Aws(None)))
+    pub(super) fn provider(&self, name: &str) -> Result<&Provider> {
+        self.credentials
+            .get(name)
+            .or_else(|| self.client.providers.get(name))
+            .filter(|p| !p.deferred())
+            .ok_or("unconfigured KMS provider")
     }
 
     pub(super) fn await_keys(&mut self) {
-        self.phase = if self.needs_credentials() {
+        self.phase = if self.credentials.is_empty()
+            && self.client.providers.values().any(Provider::deferred)
+        {
             Phase::Credentials
         } else {
             Phase::Keys
@@ -42,14 +71,23 @@ impl Context {
         if !matches!(self.phase, Phase::Credentials) {
             return Err("wrong state");
         }
-        let mut providers = keys::providers(bytes).map_err(|e| {
+        let providers = keys::providers(bytes).map_err(|e| {
             self.detail = Some(e);
             "invalid KMS providers"
         })?;
-        let Some(Provider::Aws(Some(creds))) = providers.remove("aws") else {
-            return Err("aws credentials unset");
-        };
-        self.credentials = Some(creds);
+        if providers.is_empty()
+            || providers.iter().any(|(name, p)| {
+                p.deferred()
+                    || !self
+                        .client
+                        .providers
+                        .get(name)
+                        .is_some_and(Provider::deferred)
+            })
+        {
+            return Err("invalid on-demand KMS credentials");
+        }
+        self.credentials = providers;
         if self.work.is_none() {
             self.start_create()
         } else {
@@ -58,26 +96,99 @@ impl Context {
         }
     }
 
-    pub(super) fn aws_child(
-        &self,
-        master: &Master,
-        encrypt: bool,
-        data: &[u8],
-    ) -> Result<Arc<Child>> {
-        let creds = match self.client.providers.get(&master.name) {
-            Some(Provider::Aws(Some(c))) => c,
-            Some(Provider::Aws(None)) => {
-                self.credentials.as_ref().ok_or("aws credentials unset")?
+    pub(super) fn dispatch(&mut self) -> Result<()> {
+        for job in &self.batch.pending {
+            let (master, _, _) = job.parts();
+            let Target::Cloud(key) = &master.target else {
+                continue;
+            };
+            let scope = key.scope(&master.name)?;
+            if self.batch.tokens.contains_key(&scope)
+                || self.batch.auth.iter().any(|(s, _)| s == &scope)
+            {
+                continue;
             }
-            _ => return Err("unconfigured KMS provider"),
-        };
-        Ok(Arc::new(Child::new(
-            master,
-            creds,
-            encrypt,
-            data,
-            self.client.retry,
-        )?))
+            let Provider::Cloud(identity) = self.provider(&master.name)? else {
+                return Err("expected OAuth provider");
+            };
+            let token = match identity {
+                Identity::Bearer(token) => Some(token.clone()),
+                _ if self.credentials.contains_key(&master.name) => None,
+                _ => self.client.tokens.get(&scope, Instant::now())?,
+            };
+            if let Some(token) = token {
+                self.batch.tokens.insert(scope, token);
+            } else {
+                let message = kms_message::authenticate(identity, &scope.domain)?;
+                let child = Child::request(
+                    &master.name,
+                    identity.authority()?,
+                    message,
+                    Protocol::Azure,
+                    Action::Auth,
+                    self.client.retry,
+                )?;
+                self.batch.auth.push((scope, Arc::new(child)));
+            }
+        }
+        if self.batch.auth.is_empty() {
+            self.issue_keys()?;
+        }
+        self.phase = Phase::Kms;
+        Ok(())
+    }
+
+    fn issue_keys(&mut self) -> Result<()> {
+        for job in std::mem::take(&mut self.batch.pending) {
+            let (master, encrypt, data) = job.parts();
+            let child = match (&master.target, self.provider(&master.name)?) {
+                (Target::Aws(_), Provider::Aws(creds)) => {
+                    Child::new(master, creds, encrypt, data, self.client.retry)?
+                }
+                (Target::Cloud(key), Provider::Cloud(_)) => {
+                    let token = self
+                        .batch
+                        .tokens
+                        .get(&key.scope(&master.name)?)
+                        .ok_or("authentication failed, no oauth token")?;
+                    let message = kms_message::cloud_key(key, token, encrypt, data)?;
+                    let action = if encrypt {
+                        Action::Encrypt
+                    } else {
+                        Action::Decrypt
+                    };
+                    Child::request(
+                        &master.name,
+                        key.authority(),
+                        message,
+                        Protocol::Azure,
+                        action,
+                        self.client.retry,
+                    )?
+                }
+                _ => return Err("incompatible KMS provider"),
+            };
+            self.batch.jobs.push((Arc::new(child), job));
+        }
+        self.batch.tokens.clear();
+        Ok(())
+    }
+
+    fn finish_auth(&mut self) -> Result<()> {
+        let mut grants = Vec::new();
+        for (scope, child) in std::mem::take(&mut self.batch.auth) {
+            let body = child.result().map_err(|e| {
+                self.detail = Some(e);
+                "OAuth request failed"
+            })?;
+            let grant = Grant::parse(&body, Instant::now())?;
+            self.batch.tokens.insert(scope.clone(), grant.token.clone());
+            if !self.credentials.contains_key(&scope.provider) {
+                grants.push((scope, grant));
+            }
+        }
+        self.client.tokens.publish(grants)?;
+        self.issue_keys()
     }
 
     pub fn next_kms(&self) -> Result<Option<*const Child>> {
@@ -85,20 +196,23 @@ impl Context {
             return Err("wrong state");
         }
         Ok(self
-            .jobs
+            .batch
+            .auth
             .iter()
-            .find(|(child, _)| child.issue())
-            .map(|(child, _)| Arc::as_ptr(child)))
+            .map(|(_, child)| child)
+            .chain(self.batch.jobs.iter().map(|(child, _)| child))
+            .find(|child| child.issue())
+            .map(Arc::as_ptr))
     }
 
     pub(super) fn start_rewrap(&mut self) -> Result<()> {
         let mut docs = Vec::new();
         for entry in &self.broker.fetched {
             let master = self.opts.provider.as_ref().unwrap_or(&entry.master);
-            if master.aws.is_some() {
-                let child = self.aws_child(master, true, &entry.key[..])?;
-                self.jobs
-                    .push((child, Job::Rewrap(entry.id, master.clone())));
+            if !master.is_local() {
+                self.batch
+                    .pending
+                    .push(Job::Rewrap(entry.id, master.clone(), entry.key.clone()));
             } else {
                 let kek = self
                     .client
@@ -114,29 +228,33 @@ impl Context {
             }
         }
         self.work = Some(Work::Rewrap(docs));
-        self.phase = if self.jobs.is_empty() {
-            Phase::Ready
+        if self.batch.pending.is_empty() {
+            self.phase = Phase::Ready;
         } else {
-            Phase::Kms
-        };
+            self.dispatch()?;
+        }
         Ok(())
     }
 
     pub fn kms_done(&mut self) -> Result<()> {
-        if !matches!(self.phase, Phase::Kms) || self.jobs.is_empty() {
+        if !matches!(self.phase, Phase::Kms) {
             return Err("wrong state");
         }
-        let decrypt = matches!(self.jobs[0].1, Job::Decrypt(_));
+        if !self.batch.auth.is_empty() {
+            return self.finish_auth();
+        }
+        let first = self.batch.jobs.first().ok_or("empty KMS batch")?;
+        let decrypt = matches!(first.1, Job::Decrypt(_));
         // No cache publication or finalization until every response succeeded.
-        for (child, job) in std::mem::take(&mut self.jobs) {
+        for (child, job) in std::mem::take(&mut self.batch.jobs) {
             let data = child.result().map_err(|msg| {
                 self.detail = Some(msg);
                 "KMS request failed"
             })?;
             match job {
-                Job::Create => self.work = Some(Work::Create(wrapped(data)?)),
+                Job::Create(..) => self.work = Some(Work::Create(wrapped(data)?)),
                 Job::Decrypt(doc) => self.broker.store(doc.open(&data)?),
-                Job::Rewrap(id, master) => {
+                Job::Rewrap(id, master, _) => {
                     let Some(Work::Rewrap(docs)) = &mut self.work else {
                         return Err("wrong state");
                     };

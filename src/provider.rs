@@ -1,12 +1,12 @@
-//! AWS configuration is immutable after init. On-demand credentials belong to
+//! Provider configuration is immutable after init. On-demand credentials belong to
 //! one operation and are never stored in a key document or the client cache.
-use crate::{Result, keys};
+use crate::{Result, keys, oauth};
 use bson::{RawDocument, RawDocumentBuf, cstr, rawdoc};
 use zeroize::Zeroizing;
 
 type Parsed<T> = std::result::Result<T, String>;
 
-fn allowed(doc: &RawDocument, names: &[&str]) -> Parsed<()> {
+pub(crate) fn allowed(doc: &RawDocument, names: &[&str]) -> Parsed<()> {
     for item in doc.iter() {
         let name = item.map_err(|_| "invalid BSON")?.0.as_str();
         if !names.contains(&name) {
@@ -89,7 +89,14 @@ pub fn endpoint(input: &str) -> Parsed<String> {
 #[derive(Clone)]
 pub struct Master {
     pub name: String,
-    pub aws: Option<AwsKey>,
+    pub target: Target,
+}
+
+#[derive(Clone)]
+pub enum Target {
+    Local,
+    Aws(AwsKey),
+    Cloud(oauth::CloudKey),
 }
 
 #[derive(Clone)]
@@ -103,7 +110,7 @@ impl Master {
     pub fn local(name: &str) -> Self {
         Self {
             name: name.into(),
-            aws: None,
+            target: Target::Local,
         }
     }
     pub fn aws(name: &str, region: &str, key: &str, endpoint: Option<String>) -> Result<Self> {
@@ -123,16 +130,31 @@ impl Master {
         }
         Ok(Self {
             name: name.into(),
-            aws: Some(AwsKey {
+            target: Target::Aws(AwsKey {
                 region: region.into(),
                 key: key.into(),
                 endpoint,
             }),
         })
     }
+    pub fn is_local(&self) -> bool {
+        matches!(self.target, Target::Local)
+    }
+    pub fn aws_endpoint(&mut self) -> Result<&mut Option<String>> {
+        match &mut self.target {
+            Target::Aws(k) => Ok(&mut k.endpoint),
+            _ => Err("endpoint prohibited"),
+        }
+    }
     pub fn parse(bytes: &[u8]) -> Parsed<Self> {
         let doc = keys::document(bytes)?;
         let name = doc.get_str("provider").map_err(|_| "expected provider")?;
+        if oauth::supported(name) {
+            return Ok(Self {
+                name: name.into(),
+                target: Target::Cloud(oauth::CloudKey::parse(name, doc)?),
+            });
+        }
         if !keys::named(name, "aws") {
             if !keys::named(name, "local") {
                 return Err("unsupported KMS provider".into());
@@ -152,7 +174,10 @@ impl Master {
     }
     pub fn document(&self) -> RawDocumentBuf {
         let mut doc = rawdoc! {"provider":self.name.as_str()};
-        if let Some(aws) = &self.aws {
+        if let Target::Cloud(key) = &self.target {
+            key.append(&mut doc);
+        }
+        if let Target::Aws(aws) = &self.target {
             doc.append(cstr!("region"), aws.region.as_str());
             doc.append(cstr!("key"), aws.key.as_str());
             if let Some(ep) = &aws.endpoint {

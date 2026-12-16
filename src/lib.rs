@@ -1,7 +1,6 @@
 #![deny(unsafe_code)]
 
 mod automatic;
-mod aws;
 mod bounds;
 mod command;
 mod crypto;
@@ -17,6 +16,7 @@ mod kms_message;
 mod maintenance;
 mod marking;
 mod oauth;
+mod provider;
 mod qe;
 mod qe_tokens;
 mod range;

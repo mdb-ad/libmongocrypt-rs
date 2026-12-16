@@ -1,11 +1,12 @@
 use crate::{
     Bytes, Id, Key, Result,
     automatic::Automatic,
-    aws::{self, Master},
     command::{AnalysisConfig, Command},
     crypto::Backend,
     keys::{self, Broker, Cache, KeyDocument, Provider, Providers, Request},
     kms::Child,
+    oauth,
+    provider::{self, Master},
     qe,
     wire::Operation,
 };
@@ -13,7 +14,7 @@ use bson::{Binary, RawDocumentBuf, raw::RawArrayBuf, rawdoc};
 mod remote;
 #[cfg(all(test, cache_loom))]
 use loom::sync::Mutex;
-use remote::Job;
+use remote::{Batch, Job};
 #[cfg(not(all(test, cache_loom)))]
 use std::sync::Mutex;
 use std::{sync::Arc, time::Duration};
@@ -28,6 +29,7 @@ pub struct Client {
     cache: Mutex<Cache>,
     ttl: Duration,
     pub retry: bool,
+    tokens: oauth::Cache,
 }
 
 impl Client {
@@ -39,6 +41,7 @@ impl Client {
             cache: Mutex::default(),
             ttl: Duration::from_millis(ttl),
             retry: false,
+            tokens: oauth::Cache::default(),
         }
     }
 }
@@ -112,8 +115,8 @@ pub struct Context {
     opts: Options,
     work: Option<Work>,
     broker: Broker,
-    credentials: Option<aws::Credentials>,
-    jobs: Vec<(Arc<Child>, Job)>,
+    credentials: Providers,
+    batch: Batch,
     // Independent allocations: a later finalize must not invalidate mongo_op.
     filters: Vec<Vec<u8>>,
     result: Bytes,
@@ -129,8 +132,8 @@ impl Context {
             opts: Options::default(),
             work: None,
             broker: Broker::default(),
-            credentials: None,
-            jobs: Vec::new(),
+            credentials: Providers::new(),
+            batch: Batch::default(),
             filters: Vec::new(),
             result: Bytes::default(),
         }
@@ -284,13 +287,13 @@ impl Context {
     pub fn set_endpoint(&mut self, input: &str) -> Result<()> {
         self.options()?;
         let target = match &mut self.opts.provider {
-            Some(master) => &mut master.aws.as_mut().ok_or("endpoint prohibited")?.endpoint,
+            Some(master) => master.aws_endpoint()?,
             None => &mut self.opts.endpoint,
         };
         if target.is_some() {
             return Err("already set masterkey endpoint");
         }
-        *target = Some(aws::endpoint(input).map_err(|e| {
+        *target = Some(provider::endpoint(input).map_err(|e| {
             self.detail = Some(e);
             "Invalid endpoint"
         })?);
@@ -301,11 +304,10 @@ impl Context {
         if self.opts.provider.is_some() {
             return Err("master key already set");
         }
-        if let Some(endpoint) = self.opts.endpoint.take() {
-            let aws = master.aws.as_mut().ok_or("endpoint prohibited")?;
-            if aws.endpoint.replace(endpoint).is_some() {
-                return Err("already set masterkey endpoint");
-            }
+        if let Some(endpoint) = self.opts.endpoint.take()
+            && master.aws_endpoint()?.replace(endpoint).is_some()
+        {
+            return Err("already set masterkey endpoint");
         }
         self.opts.provider = Some(master);
         Ok(())
@@ -556,7 +558,12 @@ impl Context {
             return Err("unexpected data key option");
         }
         let master = self.opts.provider.as_ref().ok_or("master key required")?;
-        if master.name == "aws" && self.needs_credentials() {
+        if self
+            .client
+            .providers
+            .get(&master.name)
+            .is_some_and(Provider::deferred)
+        {
             self.phase = Phase::Credentials;
             return Ok(());
         }
@@ -572,10 +579,11 @@ impl Context {
             self.client.backend.random(&mut key[..])?;
             key
         };
-        if master.aws.is_some() {
-            let child = self.aws_child(master, true, &key[..])?;
-            self.jobs.push((child, Job::Create));
-            self.phase = Phase::Kms;
+        if !master.is_local() {
+            self.batch
+                .pending
+                .push(Job::Create(master.clone(), Arc::new(key)));
+            self.dispatch()?;
         } else {
             let kek = self
                 .client
@@ -639,7 +647,7 @@ impl Context {
             self.detail = Some(e);
             "invalid key document"
         })?;
-        if self.jobs.iter().any(|(_,job)| matches!(job,Job::Decrypt(old) if old.id==doc.id || old.aliases.iter().any(|a|doc.aliases.contains(a)))) {
+        if self.batch.pending.iter().any(|job| matches!(job,Job::Decrypt(old) if old.id==doc.id || old.aliases.iter().any(|a|doc.aliases.contains(a)))) {
             return Err("keys returned have duplicate keyAltNames or _id");
         }
         self.broker.accept(
@@ -647,9 +655,9 @@ impl Context {
             &doc.aliases,
             matches!(self.work, Some(Work::Rewrap(_))),
         )?;
-        if doc.master.aws.is_some() {
-            let child = self.aws_child(&doc.master, false, &doc.wrapped)?;
-            self.jobs.push((child, Job::Decrypt(doc)));
+        if !doc.master.is_local() {
+            self.provider(&doc.master.name)?;
+            self.batch.pending.push(Job::Decrypt(doc));
         } else {
             let kek = self
                 .client
@@ -678,11 +686,10 @@ impl Context {
             return Err("wrong state");
         }
         self.broker.check_complete()?;
-        if !self.jobs.is_empty() {
+        if !self.batch.pending.is_empty() {
             // C prepends vault responses to its list of returned keys.
-            self.jobs.reverse();
-            self.phase = Phase::Kms;
-            return Ok(());
+            self.batch.pending.reverse();
+            return self.dispatch();
         }
         self.complete_keys()
     }

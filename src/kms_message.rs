@@ -10,7 +10,9 @@
 //! byte buffers wrapped in `Zeroizing` and are never copied into errors or
 //! logs.
 
+use crate::oauth::{CloudKey, Identity, host};
 use crate::{Bytes, Result};
+use std::ffi::c_char;
 use std::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -32,6 +34,35 @@ unsafe extern "C" {
     fn kms_request_opt_new() -> KmsRequestOpt;
     fn kms_request_opt_destroy(opt: KmsRequestOpt);
     fn kms_request_opt_set_connection_close(opt: KmsRequestOpt, connection_close: bool);
+    fn kms_request_opt_set_provider(opt: KmsRequestOpt, provider: usize) -> bool;
+    fn kms_request_get_error(request: KmsRequest) -> *const c_char;
+    fn kms_request_to_string(request: KmsRequest) -> *mut c_char;
+    fn kms_azure_request_oauth_new(
+        host: *const c_char,
+        scope: *const c_char,
+        tenant: *const c_char,
+        client: *const c_char,
+        secret: *const c_char,
+        opt: KmsRequestOpt,
+    ) -> KmsRequest;
+    fn kms_azure_request_wrapkey_new(
+        host: *const c_char,
+        token: *const c_char,
+        key: *const c_char,
+        version: *const c_char,
+        data: *const u8,
+        len: usize,
+        opt: KmsRequestOpt,
+    ) -> KmsRequest;
+    fn kms_azure_request_unwrapkey_new(
+        host: *const c_char,
+        token: *const c_char,
+        key: *const c_char,
+        version: *const c_char,
+        data: *const u8,
+        len: usize,
+        opt: KmsRequestOpt,
+    ) -> KmsRequest;
 
     fn kms_encrypt_request_new(
         plaintext: *const u8,
@@ -246,16 +277,114 @@ fn finish_request(
         }
         // to_bytes produces an unsigned request. get_signed instead transfers
         // a separate NUL-terminated allocation to the caller.
-        let bytes = kms_request_get_signed(request);
-        if bytes.is_null() {
-            return Err("failed to serialize KMS request");
-        }
+        copy_message(kms_request_get_signed(request))
+    }
+}
+
+// SAFETY: bytes must be an owned string returned by kms-message, or null.
+unsafe fn copy_message(bytes: *mut c_char) -> Result<Bytes> {
+    if bytes.is_null() {
+        return Err("failed to serialize KMS request");
+    }
+    unsafe {
         let len = std::ffi::CStr::from_ptr(bytes).to_bytes().len();
         let out = std::slice::from_raw_parts_mut(bytes.cast::<u8>(), len);
         let owned = Bytes::new(out.to_vec());
         out.zeroize();
         kms_request_free_string(bytes);
         Ok(owned)
+    }
+}
+
+fn param(s: &str) -> Result<Secret> {
+    Secret::new(s, "invalid KMS request parameter")
+}
+
+fn request(provider: usize, build: impl FnOnce(KmsRequestOpt) -> KmsRequest) -> Result<Bytes> {
+    global_acquire()?;
+    // SAFETY: options and request are local to this synchronous call. Check
+    // construction errors before serialization, without echoing secret data.
+    let result = unsafe {
+        let opt = kms_request_opt_new();
+        if opt.is_null() {
+            global_release();
+            return Err("kms_request_opt_new failed");
+        }
+        kms_request_opt_set_connection_close(opt, true);
+        let req = if kms_request_opt_set_provider(opt, provider) {
+            build(opt)
+        } else {
+            std::ptr::null_mut()
+        };
+        kms_request_opt_destroy(opt);
+        let result = if req.is_null() || !kms_request_get_error(req).is_null() {
+            Err("error constructing KMS message")
+        } else {
+            copy_message(kms_request_to_string(req))
+        };
+        if !req.is_null() {
+            kms_request_destroy(req);
+        }
+        result
+    };
+    global_release();
+    result
+}
+
+const AZURE: usize = 1;
+
+pub fn authenticate(identity: &Identity, domain: &str) -> Result<Bytes> {
+    let hostname = param(host(identity.authority()?))?;
+    match identity {
+        Identity::Bearer(_) => Err("unexpected OAuth request"),
+        Identity::Azure {
+            tenant,
+            client,
+            secret,
+            ..
+        } => {
+            let scope = param(&format!("https%3A%2F%2F{domain}%2F.default"))?;
+            let (tenant, client, secret) = (param(tenant)?, param(client)?, param(secret)?);
+            // SAFETY: all strings remain live through request serialization.
+            request(AZURE, |opt| unsafe {
+                kms_azure_request_oauth_new(
+                    hostname.as_ptr(),
+                    scope.as_ptr(),
+                    tenant.as_ptr(),
+                    client.as_ptr(),
+                    secret.as_ptr(),
+                    opt,
+                )
+            })
+        }
+    }
+}
+
+pub fn cloud_key(target: &CloudKey, token: &str, encrypt: bool, data: &[u8]) -> Result<Bytes> {
+    let hostname = param(host(target.authority()))?;
+    let token = param(token)?;
+    match target {
+        CloudKey::Azure { key, version, .. } => {
+            let key = param(key)?;
+            let version = version.as_deref().map(param).transpose()?;
+            let f = if encrypt {
+                kms_azure_request_wrapkey_new
+            } else {
+                kms_azure_request_unwrapkey_new
+            };
+            // SAFETY: input buffers outlive the request; null denotes no key version.
+            request(AZURE, |opt| unsafe {
+                f(
+                    hostname.as_ptr(),
+                    token.as_ptr(),
+                    key.as_ptr(),
+                    version.as_ref().map_or(std::ptr::null(), Secret::as_ptr),
+                    data.as_ptr(),
+                    data.len(),
+                    opt,
+                )
+            })
+        }
     }
 }
 
