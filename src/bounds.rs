@@ -6,6 +6,33 @@ pub fn span(len: usize, start: usize, count: usize) -> Option<Range<usize>> {
     (end <= len).then_some(start..end)
 }
 
+// KMIP TTLV has an eight-byte header and zero padding up to an eight-byte
+// boundary. The declared size excludes both the header and padding.
+pub fn ttlv_size(available: usize, declared: u32) -> Option<usize> {
+    let len = std::convert::TryFrom::try_from(declared).ok()?;
+    let total = usize::checked_add(len, 15)? & !7;
+    (total <= available).then_some(total)
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn ttlv_size_is_exact() {
+    let available: usize = kani::any();
+    let declared: u32 = kani::any();
+    let required = u64::from(declared) + 8;
+    match ttlv_size(available, declared) {
+        Some(total) => {
+            assert!(total <= available && total % 8 == 0);
+            assert!(total as u64 >= required && (total as u64) < required + 8);
+            kani::cover!(total == 16 && declared == 1);
+        }
+        None => {
+            assert!((available as u64) < ((required+7)&!7));
+            kani::cover!(available == 9 && declared == 1);
+        }
+    }
+}
+
 // QE v1 indexed values start with a little-endian u64 count covering the
 // user UUID and client ciphertext, not the counter, tokens or range metadata
 // that follow. Never allocate from this unauthenticated count.

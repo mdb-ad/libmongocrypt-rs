@@ -10,6 +10,7 @@ mod ffi;
 #[allow(unsafe_code)]
 mod hooks;
 mod keys;
+mod kmip;
 mod kms;
 #[allow(unsafe_code)]
 mod kms_message;
