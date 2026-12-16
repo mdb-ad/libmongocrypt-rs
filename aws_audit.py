@@ -89,7 +89,37 @@ def describe(detail):
     return location + ' ' + next((s for s in reasons if s.lower() in detail.lower()), 'unclassified')
 
 
-def worker(peer, uri, mode):
+def rust_symbol(peer, uri, exe):
+    """Use the vendored unified runner for BSON Symbol, unsupported by PyMongo."""
+    from phase0 import LIB, REFERENCE
+    from rust_bulk import DRIVER
+    path = SPECS / 'unified/types.json'
+    vendor = DRIVER.parent / 'spec/client-side-encryption/unified/types.json'
+    assert json.loads(vendor.read_text()) == json.loads(path.read_text())
+    prefix = REFERENCE if peer == 'c' else ROOT / 'install'
+    analyzer = BUILD / {'9.0': 'analyzer9', '8.0': 'analyzer'}[SERVER] / 'lib'
+    # Supply just the AWS fixture and inert values for the driver's other
+    # registry entries. Do not forward a sourced shell environment wholesale.
+    env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], MONGODB_URI=uri,
+               TEST_FILE=path.name, TEST_DESCRIPTION='type=symbol', CARGO_MANIFEST_DIR=str(DRIVER),
+               DYLD_PRINT_LIBRARIES='1', DYLD_LIBRARY_PATH=str(prefix / 'lib'),
+               CRYPT_SHARED_LIB_PATH=str(analyzer / 'mongo_crypt_v1.dylib'),
+               FLE_AWS_KEY=os.environ['FLE_AWS_KEY'], FLE_AWS_SECRET=os.environ['FLE_AWS_SECRET'],
+               CSFLE_LOCAL_KEY='A' * 128, CSFLE_TLS_CERT_DIR=str(BUILD), LOG_UNCAPTURED=os.devnull)
+    for field in ('AZURE_TENANTID', 'AZURE_CLIENTID', 'AZURE_CLIENTSECRET', 'GCP_EMAIL', 'GCP_PRIVATEKEY'):
+        env['FLE_' + field] = 'unused'
+    result = subprocess.run([exe, 'test::csfle_skip_local::spec::run_unified', '--exact', '--nocapture'],
+                            cwd=DRIVER, env=env, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=60)
+    images = [s for s in result.stdout.splitlines() if '/libmongocrypt.' in s and s.endswith('.dylib')]
+    assert len(images) == 1 and images[0].endswith(str((prefix / 'lib' / LIB).resolve()))
+    assert 'Executing type=symbol' in result.stdout
+    if result.returncode or '1 passed' not in result.stdout:
+        return ['fail', describe(result.stdout)]
+    return ['pass', 'Rust driver']
+
+
+def worker(peer, uri, mode, exe):
     from pymongo.uri_parser import parse_uri
     image(peer)
     aws = configure()
@@ -101,6 +131,9 @@ def worker(peer, uri, mode):
         raise ValueError('empty selection')
     results = run_documents(peer, parse_uri(uri)['nodelist'][0], docs, describe=describe,
                             progress=lambda *args, **kwargs: None) if docs else {}
+    symbol = 'types/test_type=symbol'
+    if symbol in results and results[symbol][0] == 'skip':
+        results[symbol] = rust_symbol(peer, uri, exe)
     return {'cases': {**results, **skipped}, 'projected': projected}
 
 
@@ -117,7 +150,7 @@ def summary(c, rust):
     return any(a == 'pass' and b != 'pass' for _, a, b in counts)
 
 
-def launch(peer, mode):
+def launch(peer, mode, exe):
     from live_qe import replica_set
     env = os.environ.copy()
     env.pop('PYMONGOCRYPT_LIB', None)
@@ -126,7 +159,7 @@ def launch(peer, mode):
     with replica_set(SERVER, test_commands=True) as (uri, _):
         script = 'set +x\nsource ./secrets-export.sh >/dev/null 2>&1 || exit 2\nexec "$@"'
         proc = subprocess.run(['/bin/zsh', '-f', '-c', script, 'aws-audit', sys.executable,
-                               __file__, peer, uri, mode], env=env, cwd=ROOT.parent, timeout=480,
+                               __file__, peer, uri, mode, exe], env=env, cwd=ROOT.parent, timeout=480,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if proc.returncode:
         if proc.returncode == 3:
@@ -140,8 +173,12 @@ def audit(mode):
     focus = os.getenv('AUDIT_SPEC', '')
     if focus and not re.fullmatch(r'[\w-]+', focus):
         raise SystemExit('expected a fixture stem')
+    exe = ''
+    if mode == 'audit' and focus in ('', 'types'):
+        from rust_bulk import build
+        exe = build()
     with ThreadPoolExecutor(2) as pool:
-        c, rust = pool.map(lambda p: launch(p, mode), ('c', 'rust'))
+        c, rust = pool.map(lambda p: launch(p, mode, exe), ('c', 'rust'))
     output = BUILD / f'aws-{mode}-{SERVER}{"-" + focus if focus else ""}.json'
     output.write_text(json.dumps({'c': c, 'rust': rust}, indent=2))
     if mode == 'corpus':
