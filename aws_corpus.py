@@ -1,4 +1,4 @@
-"""Run the official AWS and local CSFLE corpus fields with both schema sources."""
+"""Run the official CSFLE corpus for configured providers under both schema sources."""
 import base64
 from collections import Counter
 from copy import deepcopy
@@ -20,8 +20,8 @@ def load(name):
                            json_options=json_util.JSONOptions(tz_aware=False))
 
 
-def exercise(uri, aws):
-    providers = {'aws': aws, 'local': {'key': base64.b64decode(
+def exercise(uri, aws, cloud=None):
+    providers = {**(cloud or {}), 'aws': aws, 'local': {'key': base64.b64decode(
         'Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ'
         '5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk')}}
     keys = {p: load('corpus-key-' + p) for p in providers}
@@ -31,7 +31,8 @@ def exercise(uri, aws):
     fields = {k: v for k, v in corpus.items() if isinstance(v, dict) and v['kms'] in providers
               and v['type'] not in ('symbol', 'dbPointer')}
     assert {v['kms'] for v in fields.values()} == set(providers)
-    original = {k: v for k, v in corpus.items() if k in fields or k in ('_id', 'altname_aws', 'altname_local')}
+    metadata = {'_id'} | {'altname_' + p for p in providers}
+    original = {k: v for k, v in corpus.items() if k in fields or k in metadata}
     schema = load('corpus-schema')
     schema['properties'] = {k: v for k, v in schema['properties'].items() if k in original}
     expected = load('corpus-encrypted')

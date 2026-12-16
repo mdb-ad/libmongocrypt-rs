@@ -132,7 +132,8 @@ def worker(peer, uri, mode, exe):
     aws = configure()
     if mode == 'corpus':
         from aws_corpus import exercise
-        return exercise(uri, aws)
+        from cloud_audit import corpus_providers
+        return exercise(uri, aws, corpus_providers(filter(None, os.getenv('CORPUS_OAUTH', '').split(','))))
     docs, skipped, projected = select(os.getenv('AUDIT_SPEC'))
     if not docs and not skipped:
         raise ValueError('empty selection')
@@ -179,6 +180,11 @@ def launch(peer, mode, exe):
 
 def audit(mode):
     focus = os.getenv('AUDIT_SPEC', '')
+    if mode == 'corpus':
+        names = sorted(set(filter(None, os.getenv('CORPUS_OAUTH', '').split(','))))
+        if not set(names) <= {'azure', 'gcp'}:
+            raise SystemExit('CORPUS_OAUTH supports azure,gcp')
+        focus = '-'.join(names)
     if focus and not re.fullmatch(r'[\w-]+', focus):
         raise SystemExit('expected a fixture stem')
     exe = ''

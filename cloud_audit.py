@@ -38,6 +38,18 @@ def fresh_gcp_token():
     return creds.token
 
 
+def corpus_providers(names):
+    result = {}
+    for name in names:
+        configured, _ = configure(name)
+        if not configured:
+            raise ValueError('fixture unavailable')
+        fields = {'azure': {'tenantId': 'TENANTID', 'clientId': 'CLIENTID', 'clientSecret': 'CLIENTSECRET'},
+                  'gcp': {'email': 'EMAIL', 'privateKey': 'PRIVATEKEY'}}[name]
+        result[name] = {k: os.environ['FLE_' + name.upper() + '_' + v] for k, v in fields.items()}
+    return result
+
+
 def exercise(service, uri, describe, rust_case):
     configured, token = configure(service)
     docs, extra, projected = {}, {}, []
