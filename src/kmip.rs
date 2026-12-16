@@ -215,16 +215,30 @@ impl Parser {
                 return Err(INVALID.into());
             }
             let len = u32::from_be_bytes(self.bytes[4..].try_into().map_err(|_| INVALID)?);
-            if len == 0 || len % 8 != 0 {
-                return Err(INVALID.into());
+            // The outer frame length is exact. Match C's incremental reads
+            // even for an incomplete final item; Fields validates padding
+            // once the declared number of bytes has arrived.
+            if len as usize > LIMIT - 8 {
+                return Err(
+                    "KMS response parser error with error: 'KMS KMIP response too large'".into(),
+                );
             }
-            self.total = ttlv_size(LIMIT, len).ok_or("KMS KMIP response too large")?;
+            self.total = 8 + len as usize;
             self.bytes.reserve_exact(self.total - 8);
         }
         if self.needed() != 0 {
             return Ok(None);
         }
-        let batch = Fields(&self.bytes[8..]).nested(BATCH)?;
+        let batch = Fields(
+            Fields(&self.bytes[8..])
+                .find(BATCH, STRUCT)?
+                .ok_or_else(|| {
+                    format!(
+                        "Error getting {} response: unable to find tag: BatchItem",
+                        self.op.result_name()
+                    )
+                })?,
+        );
         let status = batch.number(0x7f)?.ok_or(INVALID)?;
         if status != 0 {
             return Err(self.op.error(batch, status)?);
@@ -264,17 +278,21 @@ impl Parser {
 }
 
 impl Op {
-    fn error(self, batch: Fields<'_>, status: u32) -> Result<String> {
-        let reason = batch.number(0x7e)?.unwrap_or(0);
-        let message = std::str::from_utf8(batch.find(0x7d, TEXT)?.unwrap_or_default())
-            .map_err(|_| INVALID)?;
-        let operation = match self {
+    fn result_name(self) -> &'static str {
+        // Retain the spelling used in the reference's public diagnostics.
+        match self {
             Self::Register | Self::Activate => "UniqueIdentifer from KMIP Register",
             Self::Create => "UniqueIdentifer from KMIP Create",
             Self::Get => "SecretData from KMIP Get",
             Self::Encrypt => "data from KMIP Encrypt",
             Self::Decrypt => "data from KMIP Decrypt",
-        };
+        }
+    }
+    fn error(self, batch: Fields<'_>, status: u32) -> Result<String> {
+        let reason = batch.number(0x7e)?.unwrap_or(0);
+        let message = std::str::from_utf8(batch.find(0x7d, TEXT)?.unwrap_or_default())
+            .map_err(|_| INVALID)?;
+        let operation = self.result_name();
         let status_name = match status {
             1 => "Operation Failed",
             2 => "Operation Pending",
