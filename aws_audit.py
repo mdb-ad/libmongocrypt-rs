@@ -78,7 +78,8 @@ def select(focus):
 
 def describe(detail):
     # Never persist exception text, request/response material or entity contents.
-    reasons = ['AccessDenied', 'ExpiredToken', 'InvalidSignature', 'InvalidCiphertext', 'NotFoundException',
+    reasons = ['SERVER-39395', 'SERVER-40829', 'symbol type',
+               'AccessDenied', 'ExpiredToken', 'InvalidSignature', 'InvalidCiphertext', 'NotFoundException',
                'UnrecognizedClient', 'server version', 'runOnRequirements', 'unsupported operation',
                'timed out', 'HTTP status=400', 'HTTP status=403', 'not all keys', 'malformed ciphertext',
                'unsupported command', 'errorContains', 'not found in', 'did not raise', 'mapReduce',
@@ -128,6 +129,9 @@ def launch(peer, mode):
                                __file__, peer, uri, mode], env=env, cwd=ROOT.parent, timeout=480,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
     if proc.returncode:
+        if proc.returncode == 3:
+            error = json.loads(proc.stdout)
+            raise SystemExit(f'{peer}: {error}')
         raise SystemExit(f'{peer} AWS worker failed (exit {proc.returncode})')
     return json.loads(proc.stdout)
 
@@ -149,6 +153,13 @@ def audit(mode):
 
 
 if __name__ == '__main__':
-    with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
-        result = worker(*sys.argv[1:])
+    try:
+        with open(os.devnull, 'w') as sink, redirect_stdout(sink), redirect_stderr(sink):
+            result = worker(*sys.argv[1:])
+    except Exception as exc:
+        import traceback
+        print(json.dumps({'type': type(exc).__name__, 'reason': describe(traceback.format_exc()),
+                          'lines': [f.lineno for f in traceback.extract_tb(exc.__traceback__)
+                                    if f.filename.endswith('aws_corpus.py')]}))
+        sys.exit(3)
     print(json.dumps(result))
