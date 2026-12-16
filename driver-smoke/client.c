@@ -2,22 +2,42 @@
 #include <mongoc/mongoc.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(call)                                                                                               \
     do {                                                                                                          \
         if (!(call)) {                                                                                            \
-            fprintf(stderr, "%s: %s\n", #call, err.message);                                                      \
+            if (aws) fprintf(stderr, "AWS smoke failed at line %d (domain %u, code %u)\n", __LINE__, err.domain, err.code); \
+            else fprintf(stderr, "%s: %s\n", #call, err.message);                                                 \
             exit(1);                                                                                              \
         }                                                                                                         \
     } while (0)
 
-int main(void) {
+int main(int argc, char **argv) {
+    const bool aws = argc == 4 && strcmp(argv[1], "--aws") == 0;
+    if (!aws && argc != 1) return 2;
     mongoc_init();
     bson_error_t err = {0};
-    mongoc_client_t *client = mongoc_client_new("mongodb://localhost:27017/?directConnection=true");
+    mongoc_client_t *client = mongoc_client_new(aws ? argv[2] : "mongodb://localhost:27017/?directConnection=true");
     CHECK(client);
     uint8_t local[96] = {0};
     bson_t *providers = BCON_NEW("local", "{", "key", BCON_BIN(BSON_SUBTYPE_BINARY, local, sizeof local), "}");
+    if (aws) {
+        const char *access = getenv("MONGOC_TEST_AWS_ACCESS_KEY_ID");
+        const char *secret = getenv("MONGOC_TEST_AWS_SECRET_ACCESS_KEY");
+        const char *token = getenv("MONGOC_TEST_AWS_SESSION_TOKEN");
+        if (!access || !secret) {
+            access = getenv("FLE_AWS_KEY");
+            secret = getenv("FLE_AWS_SECRET");
+        }
+        CHECK(access && secret);
+        bson_t config;
+        CHECK(BSON_APPEND_DOCUMENT_BEGIN(providers, "aws", &config));
+        CHECK(BSON_APPEND_UTF8(&config, "accessKeyId", access));
+        CHECK(BSON_APPEND_UTF8(&config, "secretAccessKey", secret));
+        if (token && *token) CHECK(BSON_APPEND_UTF8(&config, "sessionToken", token));
+        CHECK(bson_append_document_end(providers, &config));
+    }
     mongoc_client_encryption_opts_t *cfg = mongoc_client_encryption_opts_new();
     mongoc_client_encryption_opts_set_keyvault_client(cfg, client);
     mongoc_client_encryption_opts_set_keyvault_namespace(cfg, "driver_smoke", "key_vault");
@@ -32,7 +52,12 @@ int main(void) {
     mongoc_client_encryption_datakey_opts_t *dk = mongoc_client_encryption_datakey_opts_new();
     mongoc_client_encryption_datakey_opts_set_keyaltnames(dk, names, 1);
     bson_value_t id, encrypted, decrypted;
-    CHECK(mongoc_client_encryption_create_datakey(enc, "local", dk, &id, &err));
+    if (aws) {
+        bson_t *master = BCON_NEW("region", "us-east-1", "key", BCON_UTF8(argv[3]));
+        mongoc_client_encryption_datakey_opts_set_masterkey(dk, master);
+        bson_destroy(master);
+    }
+    CHECK(mongoc_client_encryption_create_datakey(enc, aws ? "aws" : "local", dk, &id, &err));
     bson_value_t plain = {.value_type = BSON_TYPE_INT32, .value.v_int32 = -42};
     mongoc_client_encryption_encrypt_opts_t *opts = mongoc_client_encryption_encrypt_opts_new();
     mongoc_client_encryption_encrypt_opts_set_keyaltname(opts, name);

@@ -1,9 +1,11 @@
 """Opt-in AWS test. Source the workspace test environment only in driver workers."""
 import os
+import re
 import subprocess
 import sys
 
 from compat_audit import ROOT, RUST, image
+from phase0 import BSON, BUILD, CC, LIB, REFERENCE
 
 # Public test fixture used by _make_kms_masterkey in the C driver test suite.
 MASTER = {'region': 'us-east-1',
@@ -54,18 +56,38 @@ def worker(peer, uri, operation):
     print('PASS live AWS', peer, operation, flush=True)
 
 
+def native(uri, prefix, script):
+    exe = BUILD / 'aws-c-smoke'
+    # macOS removes DYLD_* on entry to /bin/zsh. Set them in the worker.
+    script += 'export DYLD_LIBRARY_PATH="$1" DYLD_PRINT_LIBRARIES=1\nshift\nexec "$@"'
+    paths = os.pathsep.join(map(str, [prefix / 'lib', BSON / 'lib']))
+    result = subprocess.run(['/bin/zsh', '-f', '-c', script, 'aws-test', paths, exe, '--aws', uri, MASTER['key']],
+                            cwd=ROOT.parent, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=90)
+    images = [line for line in result.stderr.splitlines() if '/libmongocrypt.' in line and line.endswith('.dylib')]
+    if result.returncode or len(images) != 1 or not images[0].endswith(str((prefix / 'lib' / LIB).resolve())):
+        failure = re.search(r'AWS smoke failed at line \d+ \(domain \d+, code \d+\)', result.stderr)
+        raise SystemExit(failure[0] if failure else f'C driver AWS smoke failed or wrong image (exit {result.returncode})')
+    print('PASS native libmongoc AWS create, alias encrypt and local rewrap:', prefix, flush=True)
+
+
 def main():
     from live_qe import replica_set
+    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', BSON / 'include/libbson-1.0',
+                    '-I', BSON / 'include/libmongoc-1.0', '-L', BSON / 'lib', ROOT / 'driver-smoke/client.c',
+                    '-lmongoc-1.0', '-lbson-1.0', '-o', BUILD / 'aws-c-smoke'], check=True)
     # The server never receives the sourced environment. Neither credentials
     # nor signed requests are passed in argv, written to disk or logged.
     with replica_set() as (uri, _):
+        script = 'set +x\nsource ./secrets-export.sh >/dev/null 2>&1 || exit 2\n'
+        for prefix in (REFERENCE, ROOT / 'install'):
+            native(uri, prefix, script)
         for peer, operation in [('rust', 'write'), ('c', 'read'), ('c', 'write'), ('rust', 'rewrap')]:
             env = os.environ.copy()
             env.pop('PYMONGOCRYPT_LIB', None)
             if peer == 'rust':
                 env['PYMONGOCRYPT_LIB'] = str(RUST)
-            script = 'set +x\nsource ./secrets-export.sh >/dev/null 2>&1 || exit 2\nexec "$@"'
-            rc = subprocess.run(['/bin/zsh', '-f', '-c', script, 'aws-test', sys.executable,
+            rc = subprocess.run(['/bin/zsh', '-f', '-c', script + 'exec "$@"', 'aws-test', sys.executable,
                                  __file__, peer, uri, operation], cwd=ROOT.parent, env=env,
                                 timeout=110).returncode
             if rc:
