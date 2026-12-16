@@ -6,7 +6,7 @@ from bson import BSON, json_util
 from compat_audit import SPECS
 from interop import Crypt, FIXTURE, ejson_to_bson, encrypt_deterministic, key_uuid, utf8_doc
 from qe_probe import bind as bind_qe, run
-from schema_probe import Lib, REFERENCE, ROOT, replay
+from schema_probe import Lib, REFERENCE, ROOT, client, replay
 
 
 def concurrent(lib):
@@ -45,6 +45,25 @@ def malformed(ref, rust):
         print(case['description'], 'MATCH')
 
 
+def unsupported(lib):
+    # PyMongo no longer has Collection.map_reduce. Replay the wire command
+    # directly: rejection occurs before collection discovery or key lookup.
+    doc = json_util.loads((SPECS / 'unified/unsupportedCommand.json').read_text())
+    op, = doc['tests'][0]['operations']
+    coll = next(e['collection'] for e in doc['createEntities']
+                if e.get('collection', {}).get('id') == op['object'])
+    cmd = BSON.encode({'mapreduce': coll['collectionName'], **op['arguments']})
+    with client(lib) as handle:
+        ctx = lib.dll.mongocrypt_ctx_new(handle)
+        try:
+            assert not lib.dll.mongocrypt_ctx_encrypt_init(ctx, b'default', -1, lib.data_binary(cmd))
+            status = lib.status(ctx, 'init')
+            assert op['expectError']['errorContains'] in status['message']
+            return status
+        finally:
+            lib.dll.mongocrypt_ctx_destroy(ctx)
+
+
 if __name__ == '__main__':
     ref, rust = Lib(REFERENCE), Lib(ROOT / 'install')
     for lib in (ref, rust):
@@ -55,6 +74,8 @@ if __name__ == '__main__':
     assert concurrent(rust) == expected
     print('PASS 8 workers, 512 independent warm contexts, identical ciphertexts')
     malformed(ref, rust)
+    assert unsupported(ref) == unsupported(rust)
+    print('PASS unsupported mapreduce command: exact error at initialization')
     for folder in ['lookup/qe', 'bulkWrite/simple', 'fle2-explain/with-mongocryptd']:
         target = replay(ref, folder, until_analysis=True)
         assert target[-2] == 2 and isinstance(target[-1], bytes)

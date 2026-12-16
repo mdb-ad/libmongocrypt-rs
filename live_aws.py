@@ -12,11 +12,7 @@ MASTER = {'region': 'us-east-1',
           'key': 'arn:aws:kms:us-east-1:579766882180:key/89fcc2c4-08b0-4bd9-9f25-e30687b580d0'}
 
 
-def worker(peer, uri, operation):
-    from pymongo import MongoClient
-    from pymongo.encryption import Algorithm, ClientEncryption
-
-    image(peer)
+def aws_fixture():
     profile = os.environ
     access = profile.get('MONGOC_TEST_AWS_ACCESS_KEY_ID') or profile.get('FLE_AWS_KEY')
     secret = profile.get('MONGOC_TEST_AWS_SECRET_ACCESS_KEY') or profile.get('FLE_AWS_SECRET')
@@ -25,6 +21,15 @@ def worker(peer, uri, operation):
     aws = {'accessKeyId': access, 'secretAccessKey': secret}
     if profile.get('MONGOC_TEST_AWS_SESSION_TOKEN'):
         aws['sessionToken'] = profile['MONGOC_TEST_AWS_SESSION_TOKEN']
+    return aws
+
+
+def worker(peer, uri, operation):
+    from pymongo import MongoClient
+    from pymongo.encryption import Algorithm, ClientEncryption
+
+    image(peer)
+    aws = aws_fixture()
     providers = {'aws': aws, 'local': {'key': bytes(range(96))}}
     with MongoClient(uri, timeoutMS=30000) as plain:
         def fresh():
@@ -99,7 +104,10 @@ def main():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 1:
+    if sys.argv[1:] in (['--audit'], ['--corpus']):
+        from aws_audit import audit
+        audit(sys.argv[1][2:])
+    elif len(sys.argv) == 1:
         main()
     else:
         try:

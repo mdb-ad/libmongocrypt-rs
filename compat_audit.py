@@ -69,27 +69,34 @@ def image(peer):
 def run(peer, focus):
     image(peer)
     from live_qe import replica_set
-    sys.path.insert(0, str(BUILD / 'pymongo-4.20.3'))
     scenarios = [p for p, _, g in inventory('unified') if g == 'local'
                  and p.stem != BULK and (not focus or p.stem == focus)]
     if not scenarios:
         raise ValueError('no local scenarios selected')
-    selected = set(scenarios)
+    documents = {path: json.loads(path.read_text()) for path in set(scenarios)}
+    with replica_set(SERVER) as (_, client):
+        address = client.primary
+        client.close()
+        results = run_documents(peer, address, documents)
+    output(peer, focus).write_text(json.dumps(results, indent=2))
+
+
+def run_documents(peer, address, documents, *, describe=lambda detail: detail, progress=print):
+    """Run public fixture documents; the upstream runner fills placeholders in memory."""
+    sys.path.insert(0, str(BUILD / 'pymongo-4.20.3'))
     analyzer = {'9.0': 'analyzer9', '8.0': 'analyzer'}[SERVER]
-    with replica_set(SERVER) as (_, client), tempfile.TemporaryDirectory(dir=BUILD) as tmp, ExitStack() as cleanup:
-        os.environ.update(DB_IP='localhost', DB_PORT=str(client.primary[1]))
+    with tempfile.TemporaryDirectory(dir=BUILD) as tmp, ExitStack() as cleanup:
+        os.environ.update(DB_IP='localhost', DB_PORT=str(address[1]))
         import test
         from test.unified_format import generate_test_classes
         test.setup()
         cleanup.callback(test.teardown)
         cleanup.callback(test.client_context.client.close)
-        if test.client_context.client.primary != client.primary:
+        if test.client_context.client.primary != address:
             raise RuntimeError('unexpected test server')
-        client.close()  # Release the bootstrap monitor before the runner checks for leaked clients.
         directory = Path(tmp) / 'unified'
         directory.mkdir()
-        for path in selected:
-            doc = json.loads(path.read_text())
+        for path, doc in documents.items():
             for entity in doc['createEntities']:
                 opts = entity.get('client', {}).get('autoEncryptOpts')
                 if opts is not None and not (opts.get('bypassQueryAnalysis') or opts.get('bypassAutoEncryption')):
@@ -113,11 +120,11 @@ def run(peer, focus):
                 for status, entries in [('skip', result.skipped), ('fail', result.failures + result.errors)]:
                     for item, detail in entries:
                         if item is case:
-                            results[key] = [status, detail]
-            print(peer, cls.TEST_SPEC['description'], result.testsRun, len(result.skipped),
+                            results[key] = [status, describe(detail)]
+            progress(peer, cls.TEST_SPEC['description'], result.testsRun, len(result.skipped),
                   len(result.errors + result.failures), flush=True)
-        assert len(results) == len(scenarios)
-        output(peer, focus).write_text(json.dumps(results, indent=2))
+        assert len(results) == sum(len(doc['tests']) for doc in documents.values())
+        return results
 
 
 def output(peer, focus):

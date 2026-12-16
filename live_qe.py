@@ -34,7 +34,7 @@ def peer(uri):
 
 
 @contextmanager
-def replica_set(version='8.0'):
+def replica_set(version='8.0', *, test_commands=False):
     mongod = ROOT.parent / 'mongodb-binaries' / version / 'bin/mongod'
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -45,7 +45,8 @@ def replica_set(version='8.0'):
         log = Path(data) / 'mongod.log'
         proc = subprocess.Popen([mongod, '--dbpath', data, '--logpath', log, '--port', str(port),
                                  '--bind_ip', '127.0.0.1', '--replSet', 'qeTrial', '--oplogSize', '64',
-                                 '--setParameter', 'shutdownTimeoutMillisForSignaledShutdown=100'])
+                                 '--setParameter', 'shutdownTimeoutMillisForSignaledShutdown=100',
+                                 *(['--setParameter', 'enableTestCommands=1'] if test_commands else [])])
         try:
             with MongoClient(host, directConnection=True, serverSelectionTimeoutMS=10000) as bootstrap:
                 bootstrap.admin.command('replSetInitiate', {'_id': 'qeTrial', 'members': [{'_id': 0, 'host': host}]})
