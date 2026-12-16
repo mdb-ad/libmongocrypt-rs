@@ -1,6 +1,7 @@
 //! Schedule the real context request/commit paths using Loom's cache mutex.
 //! Inputs stand in for already authenticated, unwrapped local vault replies.
 use super::*;
+use crate::keys::Entry;
 use loom::thread;
 use std::time::Instant;
 

@@ -18,7 +18,7 @@ def main():
     shutil.copy2(ROOT / 'target/debug' / LIB, lib / SONAME)
     (lib / LIB).unlink(missing_ok=True)
     (lib / LIB).symlink_to(SONAME)
-    subprocess.run([sys.executable, ROOT / 'phase0.py', '--candidate', prefix, '--partial'], check=True)
+    subprocess.run([sys.executable, ROOT / 'phase0.py', '--candidate', prefix], check=True)
     subprocess.run([sys.executable, ROOT / 'interop.py', prefix], check=True)
 
 

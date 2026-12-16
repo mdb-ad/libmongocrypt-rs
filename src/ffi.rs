@@ -1,5 +1,6 @@
 //! Safety contract for all exports: non-null handles are live objects from this
-//! library, destruction is exclusive, and only Crypt may be used concurrently.
+//! library, destruction is exclusive. Crypt and independent KMS children may
+//! be used concurrently. Finish all child calls before parent kms_done/drop.
 //! C supplies readable input spans and writable, non-aliasing output slots.
 //! Views into context buffers are read-only and expire at context destruction.
 use crate::{
@@ -8,6 +9,7 @@ use crate::{
     crypto::Backend,
     engine::{Client, Context},
     keys,
+    kms::Child,
 };
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -56,6 +58,8 @@ pub(crate) struct Config {
     providers: keys::Providers,
     backend: Backend,
     ttl: Option<u64>,
+    retry: bool,
+    credentials_state: bool,
     client: Option<Arc<Client>>,
     initialized: bool,
     status: Status,
@@ -209,7 +213,10 @@ export! {fn mongocrypt_init(p:*mut Crypt) -> bool {
     let analysis=match crate::command::AnalysisConfig::new(std::mem::take(&mut c.analysis)) {
         Ok(cfg)=>cfg,Err(e)=>return c.status.fail(e),
     };
-    c.client=Some(Arc::new(Client::new(std::mem::take(&mut c.providers),std::mem::take(&mut c.backend),c.ttl.unwrap_or(60000),analysis)));
+    if !c.credentials_state && matches!(c.providers.get("aws"), Some(keys::Provider::Aws(None))){return c.status.fail("aws credentials unset");}
+    let mut client=Client::new(std::mem::take(&mut c.providers),std::mem::take(&mut c.backend),c.ttl.unwrap_or(60000),analysis);
+    client.retry=c.retry;
+    c.client=Some(Arc::new(client));
     c.initialized = true;
     true
 }}
@@ -328,13 +335,17 @@ macro_rules! opt_in {
         export! {fn $name(p:*mut Crypt $(,$arg:$ty)*) -> bool {unsafe {option(p,|_|Ok(()))}}}
     };
 }
-opt_in!(mongocrypt_setopt_retry_kms,_enabled:bool);
+export! {fn mongocrypt_setopt_retry_kms(p:*mut Crypt, enabled:bool)->bool {
+    unsafe{option(p,|c|{c.retry=enabled;Ok(())})}
+}}
 opt_in!(mongocrypt_setopt_log_handler,_callback:Log,_ctx:*mut c_void);
 opt_in!(mongocrypt_setopt_use_range_v2);
 export! {fn mongocrypt_setopt_enable_multiple_collinfo(p:*mut Crypt) -> bool {
     unsafe {option(p,|c|{c.analysis.multiple=true;Ok(())})}
 }}
-export! {fn mongocrypt_setopt_use_need_kms_credentials_state(_p:*mut Crypt) -> () {}}
+export! {fn mongocrypt_setopt_use_need_kms_credentials_state(p:*mut Crypt) -> () {
+    unsafe{option(p,|c|{c.credentials_state=true;Ok(())})};
+}}
 export! {fn mongocrypt_setopt_use_need_mongo_collinfo_with_db_state(p:*mut Crypt) -> () {
     unsafe {option(p,|c|{c.analysis.with_db=true;Ok(())})};
 }}
@@ -377,15 +388,6 @@ export! {fn mongocrypt_ctx_mongo_db(p:*mut Ctx) -> *const c_char {
     result
 }}
 
-// Drivers import these even for local-only clients. Never report success for
-// unsupported work. No KMS child can be issued by this implementation yet.
-macro_rules! unsupported {
-    ($name:ident $(,$arg:ident:$ty:ty)*) => {
-        export! {fn $name(p:*mut Ctx $(,$arg:$ty)*) -> bool {
-            unsafe {apply(p,|_|Err("unsupported operation in local CSFLE build"))}
-        }}
-    };
-}
 input!(mongocrypt_ctx_explicit_encrypt_expression_init, expression);
 input!(mongocrypt_ctx_setopt_algorithm_range, set_range);
 input!(mongocrypt_ctx_setopt_algorithm_text, set_text);
@@ -400,17 +402,44 @@ export! {fn mongocrypt_ctx_setopt_query_type(p:*mut Ctx,query:*const c_char,n:i3
         ctx.set_query(bytes)
     })}
 }}
-unsupported!(mongocrypt_ctx_provide_kms_providers,_doc:*mut Binary);
-unsupported!(mongocrypt_ctx_kms_done);
-export! {fn mongocrypt_ctx_next_kms_ctx(_p:*mut Ctx) -> *mut c_void {ptr::null_mut()}}
-export! {fn mongocrypt_kms_ctx_bytes_needed(_p:*mut c_void) -> u32 {0}}
-export! {fn mongocrypt_kms_ctx_usleep(_p:*mut c_void) -> i64 {0}}
-export! {fn mongocrypt_kms_ctx_endpoint(_p:*mut c_void,_out:*mut *const c_char) -> bool {false}}
-export! {fn mongocrypt_kms_ctx_fail(_p:*mut c_void) -> bool {false}}
-export! {fn mongocrypt_kms_ctx_feed(_p:*mut c_void,_input:*mut Binary) -> bool {false}}
-export! {fn mongocrypt_kms_ctx_message(_p:*mut c_void,_out:*mut Binary) -> bool {false}}
-export! {fn mongocrypt_kms_ctx_status(_p:*mut c_void,_out:*mut Status) -> bool {false}}
-export! {fn mongocrypt_kms_ctx_get_kms_provider(_p:*mut c_void,_len:*mut u32) -> *const c_char {ptr::null()}}
+input!(mongocrypt_ctx_provide_kms_providers, provide);
+export! {fn mongocrypt_ctx_kms_done(p:*mut Ctx)->bool {unsafe{apply(p,Context::kms_done)}}}
+export! {fn mongocrypt_ctx_next_kms_ctx(p:*mut Ctx)->*const Child {
+    let mut result=ptr::null();
+    unsafe{apply(p,|ctx|{result=ctx.next_kms()?.unwrap_or(ptr::null());Ok(())})};
+    result
+}}
+export! {fn mongocrypt_kms_ctx_bytes_needed(p:*const Child)->u32 {unsafe{p.as_ref()}.map_or(0,Child::needed)}}
+export! {fn mongocrypt_kms_ctx_usleep(p:*const Child)->i64 {unsafe{p.as_ref()}.map_or(0,Child::delay)}}
+export! {fn mongocrypt_kms_ctx_endpoint(p:*const Child,out:*mut *const c_char)->bool {
+    let (Some(k),Some(out))=(unsafe{p.as_ref()},unsafe{out.as_mut()}) else {return false};
+    *out=k.endpoint.as_ptr();true
+}}
+export! {fn mongocrypt_kms_ctx_fail(p:*const Child)->bool {unsafe{p.as_ref()}.is_some_and(|k|k.feed(None).is_ok())}}
+export! {fn mongocrypt_kms_ctx_feed_with_retry(p:*const Child,input:*const Binary,retry:*mut bool)->bool {
+    let Some(retry)=(unsafe{retry.as_mut()}) else {return false};
+    *retry=false;
+    let (Some(k),Some(input))=(unsafe{p.as_ref()},unsafe{input.as_ref()}) else {return false};
+    let Ok(bytes)=(unsafe{input.read()}) else {return false};
+    match k.feed(Some(bytes)){Ok(r)=>{*retry=r;true},Err(_)=>false}
+}}
+export! {fn mongocrypt_kms_ctx_feed(p:*const Child,input:*const Binary)->bool {
+    unsafe{mongocrypt_kms_ctx_feed_with_retry(p,input,&mut false)}
+}}
+export! {fn mongocrypt_kms_ctx_message(p:*const Child,out:*mut Binary)->bool {
+    let (Some(k),Some(out))=(unsafe{p.as_ref()},unsafe{out.as_mut()}) else {return false};
+    out.view(&k.message).is_ok()
+}}
+export! {fn mongocrypt_kms_ctx_status(p:*const Child,out:*mut Status)->bool {
+    let (Some(k),Some(out))=(unsafe{p.as_ref()},unsafe{out.as_mut()}) else {return false};
+    if let Some(msg)=k.error(){return out.fail(&msg);}
+    *out=Status::default();true
+}}
+export! {fn mongocrypt_kms_ctx_get_kms_provider(p:*const Child,len:*mut u32)->*const c_char {
+    let Some(k)=(unsafe{p.as_ref()}) else {return ptr::null()};
+    if let Some(n)=unsafe{len.as_mut()}{*n=k.provider.as_bytes().len() as u32;}
+    k.provider.as_ptr()
+}}
 export! {fn mongocrypt_setopt_set_crypt_shared_lib_path_override(p:*mut Crypt,path:*const c_char) -> () {
     unsafe {option(p,|c|{c.analysis.override_path=Some(path_string(path)?);Ok(())})};
 }}

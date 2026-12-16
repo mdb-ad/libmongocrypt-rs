@@ -3,7 +3,7 @@ use crate::aws::{Credentials, Master};
 use crate::{Bytes, Id, Key, Result, crypto::Backend};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bson::{
-    Binary, DateTime, RawDocument, RawDocumentBuf, cstr,
+    Binary, DateTime, RawDocument, cstr,
     raw::{RawArrayBuf, RawBsonRef},
     rawdoc,
     spec::BinarySubtype,
@@ -88,7 +88,7 @@ pub fn providers(bytes: &[u8]) -> Result<Providers> {
     Ok(result)
 }
 
-fn uuid(id: Id) -> Binary {
+pub fn uuid(id: Id) -> Binary {
     Binary {
         subtype: BinarySubtype::Uuid,
         bytes: id.to_vec(),
@@ -140,8 +140,15 @@ pub struct Entry {
     pub master: Master,
 }
 
-impl Entry {
-    pub fn parse(input: &[u8], providers: &Providers, backend: &Backend) -> Result<Self> {
+pub struct KeyDocument {
+    pub id: Id,
+    pub aliases: Vec<String>,
+    pub master: Master,
+    pub wrapped: Vec<u8>,
+}
+
+impl KeyDocument {
+    pub fn parse(input: &[u8]) -> Result<Self> {
         let doc = document(input)?;
         let uuid = doc.get_binary("_id").map_err(|_| BAD)?;
         if uuid.subtype != BinarySubtype::Uuid {
@@ -150,10 +157,6 @@ impl Entry {
         let id = uuid.bytes.try_into().map_err(|_| BAD)?;
         let master = doc.get_document("masterKey").map_err(|_| BAD)?;
         let master = Master::parse(master.as_bytes())?;
-        let kek = providers
-            .get(&master.name)
-            .ok_or("unconfigured KMS provider")?
-            .local()?;
         for name in ["creationDate", "updateDate"] {
             doc.get_datetime(name).map_err(|_| BAD)?;
         }
@@ -169,34 +172,35 @@ impl Entry {
             }
         }
         let wrapped = doc.get_binary("keyMaterial").map_err(|_| BAD)?;
-        if wrapped.subtype != BinarySubtype::Generic || wrapped.bytes.len() != 160 {
+        if wrapped.subtype != BinarySubtype::Generic
+            || wrapped.bytes.is_empty()
+            || (master.aws.is_none() && wrapped.bytes.len() != 160)
+        {
             return Err(BAD);
         }
-        let raw = backend.decrypt(kek, &[], wrapped.bytes)?;
-        let key = Arc::new(Key::new(raw.as_slice().try_into().map_err(|_| BAD)?));
         Ok(Self {
             id,
             aliases,
-            key,
             master,
+            wrapped: wrapped.bytes.to_vec(),
         })
     }
 
-    pub fn rewrap(
-        &self,
-        backend: &Backend,
-        providers: &Providers,
-        target: Option<&Master>,
-    ) -> Result<RawDocumentBuf> {
-        let master = target.unwrap_or(&self.master);
-        let kek = providers
-            .get(&master.name)
-            .ok_or("unconfigured KMS provider")?
-            .local()?;
-        let material = wrap(backend, kek, &self.key)?;
-        Ok(rawdoc! {"keyMaterial":material,"masterKey":master.document(),"_id":uuid(self.id)})
+    pub fn open(self, raw: &[u8]) -> Result<Entry> {
+        let key = Arc::new(Key::new(
+            raw.try_into()
+                .map_err(|_| "decrypted key is incorrect length")?,
+        ));
+        Ok(Entry {
+            id: self.id,
+            aliases: self.aliases,
+            key,
+            master: self.master,
+        })
     }
+}
 
+impl Entry {
     fn intersects(&self, other: &Self) -> bool {
         self.id == other.id || self.aliases.iter().any(|a| other.aliases.contains(a))
     }
@@ -230,9 +234,12 @@ pub enum Request {
 
 impl Request {
     fn matches(&self, e: &Entry) -> bool {
+        self.selects(e.id, &e.aliases)
+    }
+    fn selects(&self, id: Id, aliases: &[String]) -> bool {
         match self {
-            Self::Id(id) => *id == e.id,
-            Self::Alias(name) => e.aliases.contains(name),
+            Self::Id(expected) => *expected == id,
+            Self::Alias(name) => aliases.contains(name),
         }
     }
 }
@@ -286,33 +293,52 @@ impl Broker {
         Some(rawdoc! {"$or":[{"_id":{"$in":ids}},{"keyAltNames":{"$in":names}}]}.into_bytes())
     }
 
-    pub fn feed(&mut self, e: Entry, any: bool) -> Result<()> {
-        if self.fetched.iter().any(|old| old.intersects(&e)) {
+    // Validate a vault reply before exposing a KMS request to the driver.
+    pub fn accept(&mut self, id: Id, aliases: &[String], any: bool) -> Result<()> {
+        if self
+            .fetched
+            .iter()
+            .any(|old| old.id == id || aliases.iter().any(|a| old.aliases.contains(a)))
+        {
             return Err("keys returned have duplicate keyAltNames or _id");
         }
-        if !any && !self.pending.iter().any(|r| r.matches(&e)) {
+        if !any && !self.pending.iter().any(|r| r.selects(id, aliases)) {
             return Err("unexpected key returned");
         }
         self.pending.retain(|r| {
-            if !r.matches(&e) {
+            if !r.selects(id, aliases) {
                 return true;
             }
             if let Request::Alias(name) = r {
-                self.aliases.insert(name.clone(), e.id);
+                self.aliases.insert(name.clone(), id);
             }
             false
         });
-        self.keys.insert(e.id, e.key.clone());
-        self.fetched.push(e);
         Ok(())
     }
 
-    pub fn commit(&self, cache: &mut Cache) -> Result<()> {
+    pub fn store(&mut self, e: Entry) {
+        self.keys.insert(e.id, e.key.clone());
+        self.fetched.push(e);
+    }
+
+    #[cfg(test)]
+    pub fn feed(&mut self, e: Entry, any: bool) -> Result<()> {
+        self.accept(e.id, &e.aliases, any)?;
+        self.store(e);
+        Ok(())
+    }
+
+    pub fn check_complete(&self) -> Result<()> {
         if !self.pending.is_empty() {
             return Err(
                 "not all keys requested were satisfied. Verify that key vault DB/collection name was correctly specified.",
             );
         }
+        Ok(())
+    }
+    pub fn commit(&self, cache: &mut Cache) -> Result<()> {
+        self.check_complete()?;
         // A complete batch becomes visible together and ages from one instant.
         let now = Instant::now();
         for entry in &self.fetched {
@@ -360,7 +386,9 @@ mod tests {
             let names: RawArrayBuf = aliases(v).into_iter().collect();
             let doc = rawdoc! {"_id":uuid(id(v)),"keyAltNames":names,"masterKey":{"provider":"local"},
             "creationDate":DateTime::now(),"updateDate":DateTime::now(),"status":0,"keyMaterial":wrapped.clone()};
-            Entry::parse(doc.as_bytes(), &providers, &backend)
+            let doc = KeyDocument::parse(doc.as_bytes())?;
+            let raw = backend.decrypt(providers["local"].local()?, &[], &doc.wrapped)?;
+            doc.open(&raw)
         };
         for case in cases {
             let mut cache = Cache::default();

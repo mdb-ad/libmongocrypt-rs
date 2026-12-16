@@ -4,13 +4,16 @@ use crate::{
     aws::{self, Master},
     command::{AnalysisConfig, Command},
     crypto::Backend,
-    keys::{self, Broker, Cache, Entry, Providers, Request},
+    keys::{self, Broker, Cache, KeyDocument, Provider, Providers, Request},
+    kms::Child,
     qe,
     wire::Operation,
 };
-use bson::{Binary, raw::RawArrayBuf, rawdoc};
+use bson::{Binary, RawDocumentBuf, raw::RawArrayBuf, rawdoc};
+mod remote;
 #[cfg(all(test, cache_loom))]
 use loom::sync::Mutex;
+use remote::Job;
 #[cfg(not(all(test, cache_loom)))]
 use std::sync::Mutex;
 use std::{sync::Arc, time::Duration};
@@ -24,6 +27,7 @@ pub struct Client {
     backend: Backend,
     cache: Mutex<Cache>,
     ttl: Duration,
+    pub retry: bool,
 }
 
 impl Client {
@@ -34,6 +38,7 @@ impl Client {
             backend,
             cache: Mutex::default(),
             ttl: Duration::from_millis(ttl),
+            retry: false,
         }
     }
 }
@@ -44,6 +49,8 @@ enum Phase {
     Options,
     Analyze(i32),
     Keys,
+    Credentials,
+    Kms,
     Ready,
     Done,
 }
@@ -53,7 +60,7 @@ enum Work {
     Queryable(qe::Encrypt),
     Auto(Automatic),
     Create(Binary),
-    Rewrap,
+    Rewrap(Vec<RawDocumentBuf>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,6 +112,8 @@ pub struct Context {
     opts: Options,
     work: Option<Work>,
     broker: Broker,
+    credentials: Option<aws::Credentials>,
+    jobs: Vec<(Arc<Child>, Job)>,
     // Independent allocations: a later finalize must not invalidate mongo_op.
     filters: Vec<Vec<u8>>,
     result: Bytes,
@@ -120,6 +129,8 @@ impl Context {
             opts: Options::default(),
             work: None,
             broker: Broker::default(),
+            credentials: None,
+            jobs: Vec::new(),
             filters: Vec::new(),
             result: Bytes::default(),
         }
@@ -129,6 +140,8 @@ impl Context {
             Phase::Analyze(state) => Ok(state),
             Phase::Options => Err("ctx NULL or uninitialized"),
             Phase::Keys => Ok(3),
+            Phase::Kms => Ok(4),
+            Phase::Credentials => Ok(7),
             Phase::Ready => Ok(5),
             Phase::Done => Ok(6),
         }
@@ -311,7 +324,7 @@ impl Context {
         }
         if let Some(filter) = self.broker.filter() {
             self.filters.push(filter);
-            self.phase = Phase::Keys;
+            self.await_keys();
             return Ok(true);
         }
         Ok(false)
@@ -535,13 +548,16 @@ impl Context {
         if self.opts.id.is_some() || self.opts.random.is_some() || self.qe_options() {
             return Err("unexpected data key option");
         }
-        let name = self.opts.provider.as_ref().ok_or("master key required")?;
-        let kek = self
-            .client
-            .providers
-            .get(&name.name)
-            .ok_or("unconfigured KMS provider")?
-            .local()?;
+        let master = self.opts.provider.as_ref().ok_or("master key required")?;
+        if master.name == "aws" && self.needs_credentials() {
+            self.phase = Phase::Credentials;
+            return Ok(());
+        }
+        self.start_create()
+    }
+
+    fn start_create(&mut self) -> Result<()> {
+        let master = self.opts.provider.as_ref().ok_or("master key required")?;
         let key = if let Some(key) = self.opts.material.take() {
             key
         } else {
@@ -549,8 +565,20 @@ impl Context {
             self.client.backend.random(&mut key[..])?;
             key
         };
-        self.work = Some(Work::Create(keys::wrap(&self.client.backend, kek, &key)?));
-        self.phase = Phase::Ready;
+        if master.aws.is_some() {
+            let child = self.aws_child(master, true, &key[..])?;
+            self.jobs.push((child, Job::Create));
+            self.phase = Phase::Kms;
+        } else {
+            let kek = self
+                .client
+                .providers
+                .get(&master.name)
+                .ok_or("unconfigured KMS provider")?
+                .local()?;
+            self.work = Some(Work::Create(keys::wrap(&self.client.backend, kek, &key)?));
+            self.phase = Phase::Ready;
+        }
         Ok(())
     }
     pub fn rewrap(&mut self, filter: &[u8]) -> Result<()> {
@@ -561,8 +589,8 @@ impl Context {
         }
         keys::document(filter)?;
         self.filters.push(filter.to_vec());
-        self.work = Some(Work::Rewrap);
-        self.phase = Phase::Keys;
+        self.work = Some(Work::Rewrap(Vec::new()));
+        self.await_keys();
         Ok(())
     }
     pub fn mongo_op(&mut self) -> Result<&[u8]> {
@@ -600,9 +628,29 @@ impl Context {
         if !matches!(self.phase, Phase::Keys) {
             return Err("wrong state");
         }
-        let entry = Entry::parse(input, &self.client.providers, &self.client.backend)?;
-        self.broker
-            .feed(entry, matches!(self.work, Some(Work::Rewrap)))
+        let doc = KeyDocument::parse(input)?;
+        if self.jobs.iter().any(|(_,job)| matches!(job,Job::Decrypt(old) if old.id==doc.id || old.aliases.iter().any(|a|doc.aliases.contains(a)))) {
+            return Err("keys returned have duplicate keyAltNames or _id");
+        }
+        self.broker.accept(
+            doc.id,
+            &doc.aliases,
+            matches!(self.work, Some(Work::Rewrap(_))),
+        )?;
+        if doc.master.aws.is_some() {
+            let child = self.aws_child(&doc.master, false, &doc.wrapped)?;
+            self.jobs.push((child, Job::Decrypt(doc)));
+        } else {
+            let kek = self
+                .client
+                .providers
+                .get(&doc.master.name)
+                .ok_or("unconfigured KMS provider")?
+                .local()?;
+            let raw = self.client.backend.decrypt(kek, &[], &doc.wrapped)?;
+            self.broker.store(doc.open(&raw)?);
+        }
+        Ok(())
     }
     pub fn done(&mut self) -> Result<()> {
         if matches!(self.phase, Phase::Analyze(_)) {
@@ -619,11 +667,22 @@ impl Context {
         if !matches!(self.phase, Phase::Keys) {
             return Err("wrong state");
         }
-        if matches!(self.work, Some(Work::Rewrap)) {
+        self.broker.check_complete()?;
+        if !self.jobs.is_empty() {
+            // C prepends vault responses to its list of returned keys.
+            self.jobs.reverse();
+            self.phase = Phase::Kms;
+            return Ok(());
+        }
+        self.complete_keys()
+    }
+    fn complete_keys(&mut self) -> Result<()> {
+        if matches!(self.work, Some(Work::Rewrap(_))) {
             if self.broker.fetched.is_empty() {
                 self.phase = Phase::Done;
                 return Ok(());
             }
+            return self.start_rewrap();
         } else {
             let mut cache = self.client.cache.lock().map_err(|_| "cache unavailable")?;
             self.broker.commit(&mut cache)?;
@@ -661,15 +720,8 @@ impl Context {
                 &self.opts.names,
                 self.opts.provider.as_ref().ok_or("master key required")?,
             )?,
-            Work::Rewrap => {
-                let mut docs = RawArrayBuf::new();
-                for entry in &self.broker.fetched {
-                    docs.push(entry.rewrap(
-                        backend,
-                        &self.client.providers,
-                        self.opts.provider.as_ref(),
-                    )?);
-                }
+            Work::Rewrap(docs) => {
+                let docs: RawArrayBuf = docs.into_iter().collect();
                 Bytes::new(rawdoc! {"v":docs}.into_bytes())
             }
         };
