@@ -50,7 +50,7 @@ pub fn named(name: &str, provider: &str) -> bool {
         })
 }
 
-pub fn providers(bytes: &[u8]) -> Result<Providers> {
+pub fn providers(bytes: &[u8]) -> std::result::Result<Providers, String> {
     let mut result = Providers::new();
     for item in document(bytes)?.iter() {
         let (name, value) = item.map_err(|_| "invalid KMS provider")?;
@@ -59,19 +59,27 @@ pub fn providers(bytes: &[u8]) -> Result<Providers> {
             .ok_or("expected KMS provider document")?;
         let doc = document(doc.as_bytes())?;
         if named(name.as_str(), "aws") {
-            let creds = if doc.iter().next().is_none() && name.as_str() == "aws" {
+            let creds = if doc.iter().next().is_none() {
+                if name.as_str() != "aws" {
+                    return Err(format!(
+                        "Unexpected empty document for named KMS provider: '{}'. On-demand credentials are not supported for named KMS providers.",
+                        name.as_str()
+                    ));
+                }
                 None
             } else {
-                Some(Credentials::parse(doc)?)
+                Some(Credentials::parse(doc).map_err(|e| {
+                    format!("Failed to parse KMS provider `{}`: {e}", name.as_str())
+                })?)
             };
             result.insert(name.to_string(), Provider::Aws(creds));
             continue;
         }
         if !named(name.as_str(), "local") {
-            return Err("unsupported KMS provider");
+            return Err("unsupported KMS provider".into());
         }
         if doc.iter().count() != 1 {
-            return Err("expected only local key");
+            return Err("expected only local key".into());
         }
         let mut key = Key::new([0; 96]);
         let err = "local key must be 96 bytes";
@@ -81,7 +89,7 @@ pub fn providers(bytes: &[u8]) -> Result<Providers> {
             }
             Some(RawBsonRef::String(b64)) if STANDARD.decode_slice(b64, &mut key[..]) == Ok(96) => {
             }
-            _ => return Err(err),
+            _ => return Err(err.into()),
         }
         result.insert(name.to_string(), Provider::Local(key));
     }
@@ -148,11 +156,11 @@ pub struct KeyDocument {
 }
 
 impl KeyDocument {
-    pub fn parse(input: &[u8]) -> Result<Self> {
+    pub fn parse(input: &[u8]) -> std::result::Result<Self, String> {
         let doc = document(input)?;
         let uuid = doc.get_binary("_id").map_err(|_| BAD)?;
         if uuid.subtype != BinarySubtype::Uuid {
-            return Err(BAD);
+            return Err(BAD.into());
         }
         let id = uuid.bytes.try_into().map_err(|_| BAD)?;
         let master = doc.get_document("masterKey").map_err(|_| BAD)?;
@@ -166,7 +174,7 @@ impl KeyDocument {
             for item in names.as_array().ok_or(BAD)? {
                 let name = item.map_err(|_| BAD)?.as_str().ok_or(BAD)?.to_owned();
                 if aliases.contains(&name) {
-                    return Err("unexpected duplicate keyAltNames");
+                    return Err("unexpected duplicate keyAltNames".into());
                 }
                 aliases.push(name);
             }
@@ -176,7 +184,7 @@ impl KeyDocument {
             || wrapped.bytes.is_empty()
             || (master.aws.is_none() && wrapped.bytes.len() != 160)
         {
-            return Err(BAD);
+            return Err(BAD.into());
         }
         Ok(Self {
             id,
@@ -382,13 +390,13 @@ mod tests {
             &Key::new([1; 96]),
         )
         .unwrap();
-        let entry = |v: &Value| {
+        let entry = |v: &Value| -> std::result::Result<Entry, String> {
             let names: RawArrayBuf = aliases(v).into_iter().collect();
             let doc = rawdoc! {"_id":uuid(id(v)),"keyAltNames":names,"masterKey":{"provider":"local"},
             "creationDate":DateTime::now(),"updateDate":DateTime::now(),"status":0,"keyMaterial":wrapped.clone()};
             let doc = KeyDocument::parse(doc.as_bytes())?;
             let raw = backend.decrypt(providers["local"].local()?, &[], &doc.wrapped)?;
-            doc.open(&raw)
+            Ok(doc.open(&raw)?)
         };
         for case in cases {
             let mut cache = Cache::default();
@@ -405,11 +413,11 @@ mod tests {
                     },
                 );
             }
-            let outcome = (|| {
+            let outcome = (|| -> std::result::Result<(), String> {
                 for reply in case["replies"].as_array().into_iter().flatten() {
                     broker.feed(entry(reply)?, false)?;
                 }
-                broker.commit(&mut cache)
+                Ok(broker.commit(&mut cache)?)
             })();
             let expected = &case["expect"];
             if let Some(msg) = expected["errmsg"].as_str() {

@@ -4,6 +4,18 @@ use crate::{Result, keys};
 use bson::{RawDocument, RawDocumentBuf, cstr, rawdoc};
 use zeroize::Zeroizing;
 
+type Parsed<T> = std::result::Result<T, String>;
+
+fn allowed(doc: &RawDocument, names: &[&str]) -> Parsed<()> {
+    for item in doc.iter() {
+        let name = item.map_err(|_| "invalid BSON")?.0.as_str();
+        if !names.contains(&name) {
+            return Err(format!("Unexpected field: '{name}'"));
+        }
+    }
+    Ok(())
+}
+
 pub struct Credentials {
     pub access: Zeroizing<String>,
     pub secret: Zeroizing<String>,
@@ -27,16 +39,8 @@ impl Credentials {
                 .transpose()?,
         })
     }
-    pub fn parse(doc: &RawDocument) -> Result<Self> {
-        for item in doc.iter() {
-            if !matches!(
-                item.map_err(|_| "invalid AWS credentials")?.0.as_str(),
-                "accessKeyId" | "secretAccessKey" | "sessionToken"
-            ) {
-                return Err("unexpected AWS credential field");
-            }
-        }
-        Self::new(
+    pub fn parse(doc: &RawDocument) -> Parsed<Self> {
+        let credentials = Self::new(
             doc.get_str("accessKeyId")
                 .map_err(|_| "expected UTF-8 accessKeyId")?,
             doc.get_str("secretAccessKey")
@@ -45,24 +49,25 @@ impl Credentials {
                 .map_err(|_| "invalid sessionToken")?
                 .map(|v| v.as_str().ok_or("expected UTF-8 sessionToken"))
                 .transpose()?,
-        )
+        )?;
+        allowed(doc, &["accessKeyId", "secretAccessKey", "sessionToken"])?;
+        Ok(credentials)
     }
 }
 
-pub fn endpoint(input: &str) -> Result<String> {
-    let invalid = "invalid AWS endpoint";
+pub fn endpoint(input: &str) -> Parsed<String> {
+    let invalid = "Invalid endpoint";
     let input = input.strip_prefix("https://").unwrap_or(input);
     let authority = input.strip_suffix('/').unwrap_or(input);
     let host = if let Some((host, port)) = authority.split_once(':') {
         if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) == 0 {
-            return Err(invalid);
+            return Err(invalid.into());
         }
         host
     } else {
         authority
     };
-    if !host.contains('.')
-        || host.len() > 253
+    if host.len() > 253
         || host.split('.').any(|s| {
             s.is_empty()
                 || s.len() > 63
@@ -71,7 +76,12 @@ pub fn endpoint(input: &str) -> Result<String> {
                 || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
     {
-        return Err(invalid);
+        return Err(invalid.into());
+    }
+    if !host.contains('.') {
+        return Err(format!(
+            "Invalid endpoint, expected dot separator in host, but got: {authority}"
+        ));
     }
     Ok(authority.to_owned())
 }
@@ -120,37 +130,25 @@ impl Master {
             }),
         })
     }
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
+    pub fn parse(bytes: &[u8]) -> Parsed<Self> {
         let doc = keys::document(bytes)?;
         let name = doc.get_str("provider").map_err(|_| "expected provider")?;
         if !keys::named(name, "aws") {
             if !keys::named(name, "local") {
-                return Err("unsupported KMS provider");
+                return Err("unsupported KMS provider".into());
             }
-            if doc.iter().count() != 1 {
-                return Err("unexpected master key field");
-            }
+            allowed(doc, &["provider"])?;
             return Ok(Self::local(name));
         }
-        for item in doc.iter() {
-            if !matches!(
-                item.map_err(|_| "invalid masterKey")?.0.as_str(),
-                "provider" | "region" | "key" | "endpoint"
-            ) {
-                return Err("unexpected master key field");
-            }
-        }
+        let key = doc.get_str("key").map_err(|_| "expected UTF-8 key")?;
+        let region = doc.get_str("region").map_err(|_| "expected UTF-8 region")?;
         let ep = doc
             .get("endpoint")
             .map_err(|_| "invalid AWS endpoint")?
-            .map(|v| endpoint(v.as_str().ok_or("invalid AWS endpoint")?))
+            .map(|v| endpoint(v.as_str().ok_or("expected UTF-8 endpoint")?))
             .transpose()?;
-        Self::aws(
-            name,
-            doc.get_str("region").map_err(|_| "invalid region")?,
-            doc.get_str("key").map_err(|_| "invalid cmk")?,
-            ep,
-        )
+        allowed(doc, &["provider", "region", "key", "endpoint"])?;
+        Ok(Self::aws(name, region, key, ep)?)
     }
     pub fn document(&self) -> RawDocumentBuf {
         let mut doc = rawdoc! {"provider":self.name.as_str()};

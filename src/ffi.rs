@@ -143,6 +143,13 @@ export! {fn mongocrypt_status_set(p:*mut Status, kind:i32, code:u32, msg:*const 
 }}
 
 unsafe fn option(p: *mut Crypt, f: impl FnOnce(&mut Config) -> Result<()>) -> bool {
+    unsafe { option_with_error(p, f) }
+}
+
+unsafe fn option_with_error<E: AsRef<str>>(
+    p: *mut Crypt,
+    f: impl FnOnce(&mut Config) -> std::result::Result<(), E>,
+) -> bool {
     let Some(mut c) = unsafe { p.as_ref() }.and_then(|c| c.lock().ok()) else {
         return false;
     };
@@ -151,7 +158,7 @@ unsafe fn option(p: *mut Crypt, f: impl FnOnce(&mut Config) -> Result<()>) -> bo
     }
     match f(&mut c) {
         Ok(()) => true,
-        Err(e) => c.status.fail(e),
+        Err(e) => c.status.fail(e.as_ref()),
     }
 }
 
@@ -186,9 +193,9 @@ export! {fn mongocrypt_setopt_key_expiration(p:*mut Crypt,ms:u64) -> bool {
     unsafe {option(p,|c| {c.ttl=Some(ms);Ok(())})}
 }}
 export! {fn mongocrypt_setopt_kms_providers(p:*mut Crypt,doc:*mut Binary) -> bool {
-    unsafe {option(p,|c| {
+    unsafe {option_with_error(p,|c| {
         let providers=keys::providers(doc.as_ref().ok_or("invalid KMS providers")?.read()?)?;
-        if providers.keys().any(|name|c.providers.contains_key(name)){return Err("duplicate KMS provider");}
+        if providers.keys().any(|name|c.providers.contains_key(name)){return Err(String::from("duplicate KMS provider"));}
         c.providers.extend(providers);
         Ok(())
     })}
@@ -310,7 +317,7 @@ export! {fn mongocrypt_ctx_setopt_masterkey_aws(p:*mut Ctx,region:*const c_char,
     unsafe{apply(p,|ctx|ctx.set_provider(Master::aws("aws",text(region,rlen,"invalid region")?,text(key,klen,"invalid cmk")?,None)?))}
 }}
 export! {fn mongocrypt_ctx_setopt_masterkey_aws_endpoint(p:*mut Ctx,endpoint:*const c_char,len:i32)->bool {
-    unsafe{apply(p,|ctx|ctx.set_endpoint(text(endpoint,len,"invalid AWS endpoint")?))}
+    unsafe{apply(p,|ctx|ctx.set_endpoint(text(endpoint,len,"Invalid endpoint")?))}
 }}
 export! {fn mongocrypt_ctx_datakey_init(p:*mut Ctx) -> bool {
     unsafe {apply(p,Context::datakey)}

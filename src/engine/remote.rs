@@ -42,7 +42,11 @@ impl Context {
         if !matches!(self.phase, Phase::Credentials) {
             return Err("wrong state");
         }
-        let Some(Provider::Aws(Some(creds))) = keys::providers(bytes)?.remove("aws") else {
+        let mut providers = keys::providers(bytes).map_err(|e| {
+            self.detail = Some(e);
+            "invalid KMS providers"
+        })?;
+        let Some(Provider::Aws(Some(creds))) = providers.remove("aws") else {
             return Err("aws credentials unset");
         };
         self.credentials = Some(creds);

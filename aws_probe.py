@@ -158,6 +158,36 @@ def require_opt_in(lib):
         d.mongocrypt_destroy(handle)
 
 
+def invalid_options(lib):
+    """Capture exact client errors without ever submitting a KMS request."""
+    d = lib.dll
+    results = []
+    for provider in [{'aws': {'accessKeyId': 'test'}}, {'aws': {'secretAccessKey': 'test'}},
+                     {'aws': dict(CREDS, sessionToken=1)}, {'aws': dict(CREDS, extra=1)},
+                     {'aws:blue': {}}, {'aws:blue': dict(CREDS, accessKeyId=1)}]:
+        handle, status = d.mongocrypt_new(), d.mongocrypt_status_new()
+        try:
+            assert not d.mongocrypt_setopt_kms_providers(handle, lib.data_binary(BSON.encode(provider)))
+            assert not d.mongocrypt_status(handle, status)
+            results.append((d.mongocrypt_status_type(status), d.mongocrypt_status_code(status),
+                            d.mongocrypt_status_message(status, None)))
+        finally:
+            d.mongocrypt_status_destroy(status)
+            d.mongocrypt_destroy(handle)
+    with client(lib) as handle:
+        for opts in [{}, {'key': 'k'}, dict(MASTER, extra=1), dict(MASTER, endpoint=5),
+                     dict(MASTER, endpoint='localhost:443')]:
+            with context(lib, handle) as ctx:
+                doc = BSON.encode(dict(opts, provider='aws'))
+                assert not d.mongocrypt_ctx_setopt_key_encryption_key(ctx, lib.data_binary(doc))
+                results.append(lib.status(ctx, 'masterKey'))
+        for endpoint, size in [(None, 0), (b'example.com', -2), (b'example', -1)]:
+            with context(lib, handle) as ctx:
+                assert not d.mongocrypt_ctx_setopt_masterkey_aws_endpoint(ctx, endpoint, size)
+                results.append(lib.status(ctx, 'endpoint'))
+    return results
+
+
 def create(lib, handle, name, master, legacy, demand):
     d = lib.dll
     with context(lib, handle) as ctx:
@@ -263,6 +293,8 @@ if __name__ == '__main__':
         bind(lib)
         require_opt_in(lib)
         print(lib.path, lib.version())
+    assert invalid_options(ref) == invalid_options(rust)
+    print('PASS 14 exact provider, master key and endpoint validation errors')
     for opts in ({}, {'name': 'aws:blue'}, {'legacy': True}, {'demand': True}):
         a, b = (exercise(lib, **opts) for lib in (ref, rust))
         assert a[:3] == b[:3], opts

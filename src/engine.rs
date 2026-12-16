@@ -275,7 +275,11 @@ impl Context {
         Ok(())
     }
     pub fn set_kek(&mut self, input: &[u8]) -> Result<()> {
-        self.set_provider(Master::parse(input)?)
+        let master = Master::parse(input).map_err(|e| {
+            self.detail = Some(e);
+            "invalid master key"
+        })?;
+        self.set_provider(master)
     }
     pub fn set_endpoint(&mut self, input: &str) -> Result<()> {
         self.options()?;
@@ -286,7 +290,10 @@ impl Context {
         if target.is_some() {
             return Err("already set masterkey endpoint");
         }
-        *target = Some(aws::endpoint(input)?);
+        *target = Some(aws::endpoint(input).map_err(|e| {
+            self.detail = Some(e);
+            "Invalid endpoint"
+        })?);
         Ok(())
     }
     pub fn set_provider(&mut self, mut master: Master) -> Result<()> {
@@ -628,7 +635,10 @@ impl Context {
         if !matches!(self.phase, Phase::Keys) {
             return Err("wrong state");
         }
-        let doc = KeyDocument::parse(input)?;
+        let doc = KeyDocument::parse(input).map_err(|e| {
+            self.detail = Some(e);
+            "invalid key document"
+        })?;
         if self.jobs.iter().any(|(_,job)| matches!(job,Job::Decrypt(old) if old.id==doc.id || old.aliases.iter().any(|a|doc.aliases.contains(a)))) {
             return Err("keys returned have duplicate keyAltNames or _id");
         }
