@@ -8,7 +8,7 @@ See the [driver compatibility audit](COMPATIBILITY.md) for unified specification
 
 AWS and named AWS providers can wrap and unwrap data keys, including a session token and custom HTTPS endpoint. A client with `aws: {}` must opt into `NEED_KMS_CREDENTIALS` (7); the driver supplies credentials for the operation. Key creation, key-vault reads and rewrap-many use `NEED_KMS` (4). The driver owns TLS, networking, credential acquisition and sleeping. Native KMS children have separate parsers and stable request buffers; the driver must finish feeding them before `kms_done` or destroying the parent. AWS-to-AWS rewrap decrypts all source keys before starting the target round.
 
-`src/aws.rs` parses configuration, `src/engine/remote.rs` coordinates rounds and `src/kms.rs` handles responses and retries. `src/kms_message.rs` uses the sibling build's static `libkms_message-static.a` for SigV4 and HTTP parsing. Build the sibling library first (`just build-libmongocrypt` at the workspace root). The staged macOS library does not dynamically depend on libmongocrypt, libbson or kms-message. The AWS signer uses the native kms-message crypto backend; custom driver SHA hooks for signing are not implemented.
+`src/provider.rs` parses configuration, `src/engine/remote.rs` coordinates rounds and `src/kms.rs` handles responses and retries. `src/kms_message.rs` uses the sibling build's static `libkms_message-static.a` for request construction, signing and HTTP parsing. Build the sibling library first (`just build-libmongocrypt` at the workspace root). The staged macOS library does not dynamically depend on libmongocrypt, libbson or kms-message. The AWS signer uses the native kms-message crypto backend; custom driver SHA hooks for signing are not implemented.
 
 After staging with `python3 phase1.py`, use the Phase 2 Python environment from this directory:
 
@@ -30,6 +30,26 @@ build/py312/bin/python live_aws.py --corpus
 The live runner builds C and Rust driver clients, starts a disposable local MongoDB 8.0 replica set and sources the workspace `secrets-export.sh` only inside individual driver workers. PyMongo also exchanges ciphertext between library images and tests AWS → local → AWS rewrap with fresh clients. The test creates MongoDB data keys in the disposable vault, not AWS master keys. See [the audit](COMPATIBILITY.md) for the tested combinations and [the verification notes](verification/README.md) for the bounded protocol model.
 
 `--audit` and `--corpus` use separate MongoDB 9.0 replica sets per image by default. They record only scenario outcomes, fixed diagnostic categories and counts in `build/aws-*.json`. `--audit` includes the temporary-credential and second named AWS fixtures when available. It reports operations selected from mixed-provider files separately from original scenarios. `--corpus` uses the AWS and local key fixtures with both remote and local schemas.
+
+## Azure Key Vault and Google Cloud KMS
+
+`src/oauth.rs` implements Azure client credentials, GCP service accounts with DER or base64 private keys, direct access tokens and named providers. The driver performs OAuth and key operations as separate `NEED_KMS` rounds. A batch requests one token per missing provider/scope pair. Cached grants expire five seconds early; an operation retains its selected token while preparing requests. On-demand credentials supplied in state 7 remain private to the context. GCP supports a driver-installed RSA signing hook as well as native RS256 signing.
+
+After staging, from `libmongocrypt-rs/`:
+
+```sh
+# Offline: pinned C transcripts, JWT verification and concurrent mixed-key workflows
+build/py312/bin/python oauth_probe.py
+build/py312/bin/python mock_cloud.py
+PYMONGOCRYPT_LIB="$PWD/install/lib/libmongocrypt.dylib" build/py312/bin/python mock_cloud.py
+
+# Live: isolated C/Rust workers with the C driver test fixtures
+build/py312/bin/python live_aws.py --azure
+build/py312/bin/python live_aws.py --gcp
+CORPUS_OAUTH=gcp build/py312/bin/python live_aws.py --corpus
+```
+
+The live audit uses the Rust driver for `accessToken` cases because PyMongoCrypt 1.21.4 requires client credentials or a service account. If the supplied GCP token has expired, install `google-auth[requests]` in the test interpreter and run `FRESH_GCP_TOKEN=1 build/py312/bin/python live_aws.py --gcp` to request a new Cloud KMS-scoped fixture inside each worker. `CORPUS_OAUTH` accepts `azure`, `gcp` or both, in addition to the default AWS/local keys. The comparison reports shared failures as well as differences. **Live Azure success is pending:** the test vault rejected the issuer for both libraries (`AKV10032`). See [the audit](COMPATIBILITY.md).
 
 ## Shared-handle cache lifecycle
 
@@ -124,7 +144,7 @@ Alternatively set `CRYPT_SHARED` to the absolute analyzer path. `phase3.py` runs
 
 `src/command.rs` implements namespace selection, schema precedence, cache and state transitions; `src/marking.rs` consumes CSFLE placeholders and resolves each key by UUID or alias. `src/shared.rs` loads `mongo_crypt_v1` and creates per-command analyzers. The driver-mediated `mongocryptd` path is tested with recorded and synthetic replies. See [verification/README.md](verification/README.md) for the TLA+ model and TLC run.
 
-**Compatibility boundary:** all 80 pinned public names are exported. The local and AWS provider paths are implemented; Azure, GCP and KMIP are not. Export parity does not establish full behavioral or platform compatibility.
+**Compatibility boundary:** all 80 pinned public names are exported. Local, AWS, Azure and GCP provider paths are implemented. KMIP remains unsupported. Export parity does not establish full behavioral or platform compatibility.
 
 ## Phase 2: driver integration
 

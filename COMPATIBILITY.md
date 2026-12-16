@@ -69,6 +69,40 @@ explicit encryption and remain unchanged. All 77 deterministic ciphertexts match
 official encrypted fixture; all 145 randomized ciphertexts differed and decrypted to the
 expected values. Each whole document also round-tripped through automatic decryption.
 
+## Azure and GCP audit
+
+The paired runs use the same MongoDB 9.0.9 and crypt_shared 9.0.9 setup. PyMongo runs
+service-credential cases and the unmodified Rust driver runs the two `accessToken`
+scenarios per provider. Three cases per provider are original files. Three more are
+provider-restricted variants: create a data key, create with a named provider, and expect
+an error rewrapping with an invalid target. These results are separate from AWS and local.
+
+| Provider | Both pass | Both fail | Different outcomes |
+|---|---:|---:|---:|
+| GCP, fresh token fixture | 6 | 0 | 0 |
+| Azure | 1 | 5 | 0 |
+
+The GCP service-account path worked, including fresh JWT signing. A later rerun with the
+static access-token fixture produced HTTP 401 on both images. The two token tests passed
+again using `FRESH_GCP_TOKEN=1`. The optional three-provider corpus passed for all **400
+distinct fields** under both schema sources (156 local, 122 AWS, 122 GCP). This extends
+the 278-field corpus above; the counts overlap. Per schema, 107 deterministic ciphertexts
+matched, 209 randomized values differed and decrypted correctly, and 84 disallowed
+explicit values were rejected and passed through unchanged.
+
+Azure Key Vault returned HTTP 401 `AKV10032` (invalid issuer) for both the C and Rust
+libraries with client credentials and supplied bearer tokens. Only the expected rewrap
+failure case passed; it cannot establish successful Azure connectivity. Retest with a
+fixture authorized for the vault's tenant before claiming live Azure interoperability.
+
+Offline `oauth_probe.py` compares pinned-C key documents, cold decrypts, versioned keys,
+custom endpoints, named providers, rotating on-demand credentials, nine option errors and
+retry exhaustion. It independently verifies each synthetic GCP RS256 JWT. `mock_cloud.py`
+checks token reuse, multi-key reply decryption and rewrap to Azure and GCP. The [model](verification/README.md)
+checks two concurrent contexts. The Rust cache additionally separates scopes within a
+provider. Non-success OAuth and key responses retain selected protocol codes rather than
+echoing arbitrary response bodies, so full error-message parity is not claimed.
+
 ## Local-key selection
 
 | JSON corpus | Files | Scenarios | Local only | Mixed | Remote only | Unspecified |

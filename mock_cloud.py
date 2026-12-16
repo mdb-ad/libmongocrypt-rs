@@ -3,6 +3,8 @@ import base64
 import json
 import os
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 from bson import BSON
 from cryptography.hazmat.primitives import serialization
@@ -82,6 +84,24 @@ def exercise():
     batch = BSON.encode({'values': encrypted})
     enc = ExplicitEncrypter(vault, opts)
     with enc.mongocrypt.decryption_context(batch) as ctx:
+        for key in vault.fetch_keys(ctx.mongo_operation()):
+            ctx.add_mongo_operation_result(key)
+        ctx.complete_mongo_operation()
+        # One authorization per provider, then one unwrap per data key. Issue
+        # every child before feeding any, and deliberately reverse their order.
+        for count in (len(masters), len(encrypted)):
+            children = list(ctx.kms_contexts())
+            assert len(children) == count
+            barrier = Barrier(count, timeout=10)
+
+            def respond(child):
+                with child:
+                    barrier.wait()
+                    vault.kms_request(child)
+
+            with ThreadPoolExecutor(count) as pool:
+                list(pool.map(respond, reversed(children)))
+            ctx.complete_kms()
         result = run_state_machine(ctx, vault)
     assert BSON(result).decode()['values'] == [0, 1] * len(masters)
     assert vault.auth == {name: 2 for name in masters}

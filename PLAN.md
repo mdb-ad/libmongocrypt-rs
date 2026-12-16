@@ -30,7 +30,7 @@ Use `specifications/source/client-side-encryption/{client-side-encryption.md,tes
 
 ## Delivery order and exit gates
 
-**Ordering update:** the local-key portion of stage 5 followed stage 3. `local_qe.py` covers MongoDB 8.0 and `local_text.py` covers text on 9.0. The first stage 4 provider, AWS KMS, passed the offline differential, shared example and live C/Rust/Python driver trials. See `COMPATIBILITY.md` for boundaries. Remaining stage 4 work includes Azure, GCP and KMIP.
+**Ordering update:** the local-key portion of stage 5 followed stage 3. `local_qe.py` covers MongoDB 8.0 and `local_text.py` covers text on 9.0. Stage 4 includes AWS, Azure and GCP. GCP and AWS passed live integration. Azure passes offline but its live fixture reports an issuer mismatch on both images. Remaining stage 4 work includes the Azure retest and KMIP. See `COMPATIBILITY.md` for boundaries.
 
 | Stage | Implement | Evidence required to exit |
 | --- | --- | --- |
