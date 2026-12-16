@@ -1,4 +1,4 @@
-# Local-key driver compatibility audit
+# Driver compatibility audit
 
 Snapshot: macOS arm64, `specifications` at `eb2ee1e529cf1c2fbf8bd54c32dc32c644306d0d`.
 The live comparison uses PyMongo 4.20.3's synchronous unified runner with PyMongoCrypt 1.21.4,
@@ -7,7 +7,28 @@ Separate processes verify the loaded dyld images: bundled C 1.21.3 and staged Ru
 `1.21.5-dev0+rust.experimental.0.1.0`. The pinned sibling C build's git-describe version
 is incompatible with PyMongoCrypt's version parser; the Rust driver and direct probes use that build.
 
-## Selection
+## AWS KMS milestone (separate from the local-key counts)
+
+* The full Phase 0 comparison passed: 80/80 public names, no extra `kms_*` exports, matching
+  header/layout manifest and probe behavior. The sibling C `example-state-machine` loaded
+  the candidate and decrypted the mocked AWS fixture to `hello`.
+* `aws_probe.py` uses synthetic credentials and independently recomputes SigV4 for Encrypt
+  and Decrypt. Default, named, session-token, legacy custom-endpoint and on-demand paths
+  matched pinned C. The probe checks request contents, streaming byte counts, retry delay
+  bounds, network retry exhaustion, HTTP 400, incomplete responses, wrong key length and
+  deterministic ciphertext. `mock_aws.py` checks concurrent child feeds and mixed-provider
+  rewrap with the PyMongoCrypt binding.
+* `live_aws.py` passed against the C driver's AWS test key in `us-east-1` with a disposable
+  MongoDB 8.0.40 vault. Both native C and Rust drivers ran on the pinned and replacement
+  libraries with dyld image checks. PyMongo exchanged ciphertext in both directions with
+  bundled C 1.21.3 and Rust, including rewrap and cold decryption.
+* Live coverage uses the test environment's credentials and default AWS endpoint. Credential
+  refresh, alternate endpoints and fault injection were tested offline. This is not a full
+  run of the remote-provider specification corpus. AWS signing uses native kms-message crypto;
+  custom signing hooks, unrestricted endpoint syntax and exact malformed-body diagnostics
+  remain outside the verified set.
+
+## Local-key selection
 
 | JSON corpus | Files | Scenarios | Local only | Mixed | Remote only | Unspecified |
 |---|---:|---:|---:|---:|---:|---:|

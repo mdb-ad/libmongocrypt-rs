@@ -1,16 +1,36 @@
-# libmongocrypt-rs — experimental local-key Queryable Encryption
+# libmongocrypt-rs — experimental Rust CSFLE and Queryable Encryption
 
 The [rewrite plan](PLAN.md) starts with a reproducible C reference. The checked baseline targets macOS arm64 and the sibling `libmongocrypt` checkout at `aacbe565987aae3df8a8ddd3db0c4b83bf3868cd`.
 
 See the [driver compatibility audit](COMPATIBILITY.md) for unified specification results, remaining differences and reproduction commands.
 
-### Shared-handle cache lifecycle
+## AWS KMS
+
+AWS and named AWS providers can wrap and unwrap data keys, including a session token and custom HTTPS endpoint. A client with `aws: {}` must opt into `NEED_KMS_CREDENTIALS` (7); the driver supplies credentials for the operation. Key creation, key-vault reads and rewrap-many use `NEED_KMS` (4). The driver owns TLS, networking, credential acquisition and sleeping. Native KMS children have separate parsers and stable request buffers; the driver must finish feeding them before `kms_done` or destroying the parent. AWS-to-AWS rewrap decrypts all source keys before starting the target round.
+
+`src/aws.rs` parses configuration, `src/engine/remote.rs` coordinates rounds and `src/kms.rs` handles responses and retries. `src/kms_message.rs` uses the sibling build's static `libkms_message-static.a` for SigV4 and HTTP parsing. Build the sibling library first (`just build-libmongocrypt` at the workspace root). The staged macOS library does not dynamically depend on libmongocrypt, libbson or kms-message. The AWS signer uses the native kms-message crypto backend; custom driver SHA hooks for signing are not implemented.
+
+After staging with `python3 phase1.py`, use the Phase 2 Python environment from this directory:
+
+```sh
+# No network or live credentials required
+build/py312/bin/python aws_probe.py
+build/py312/bin/python mock_aws.py
+PYMONGOCRYPT_LIB="$PWD/install/lib/libmongocrypt.dylib" build/py312/bin/python mock_aws.py
+
+# Opt-in: calls Encrypt and Decrypt on the C driver test environment's existing AWS key
+build/py312/bin/python live_aws.py
+```
+
+The live runner builds C and Rust driver clients, starts a disposable local MongoDB 8.0 replica set and sources the workspace `secrets-export.sh` only inside individual driver workers. PyMongo also exchanges ciphertext between library images and tests AWS → local → AWS rewrap with fresh clients. The test creates MongoDB data keys in the disposable vault, not AWS master keys. See [the audit](COMPATIBILITY.md) for the tested combinations and [the verification notes](verification/README.md) for the bounded protocol model.
+
+## Shared-handle cache lifecycle
 
 Each key round reads one cache snapshot under the client mutex. Verified keys from a complete round are published together with one timestamp. Active contexts retain their key material when entries expire or an alias moves to another UUID. A zero TTL disables key expiry. On incomplete rounds Rust may issue an extra vault request compared with C; see the audit above.
 
 After staging, run `build/py312/bin/python cache_probe.py` for cold misses, eviction and failure behavior against pinned C, and `build/py312/bin/python audit_probe.py` for concurrent warm operations. The [verification notes](verification/README.md) cover Loom, TLC and concurrent analyzer tests.
 
-## Local-key QE trial (ahead of remote KMS)
+## Local-key QE trial
 
 With the Phase 3 Python environment, `crypt_shared` and `mongodb-binaries/8.0/bin/mongod` available, run from the workspace root:
 
@@ -97,7 +117,7 @@ Alternatively set `CRYPT_SHARED` to the absolute analyzer path. `phase3.py` runs
 
 `src/command.rs` implements namespace selection, schema precedence, cache and state transitions; `src/marking.rs` consumes CSFLE placeholders and resolves each key by UUID or alias. `src/shared.rs` loads `mongo_crypt_v1` and creates per-command analyzers. The driver-mediated `mongocryptd` path is tested with recorded and synthetic replies. See [verification/README.md](verification/README.md) for the TLA+ model and TLC run.
 
-**Compatibility boundary:** 76 of 80 public names are exported, including imports required by eager driver loading. Remote KMS is unsupported. Some imported functions are fail-closed entry points or setup opt-ins that do not affect local operations. No complete driver or platform parity is claimed.
+**Compatibility boundary:** all 80 pinned public names are exported. The local and AWS provider paths are implemented; Azure, GCP and KMIP are not. Export parity does not establish full behavioral or platform compatibility.
 
 ## Phase 2: driver integration
 
@@ -133,7 +153,7 @@ python3 libmongocrypt-rs/phase1.py
 cargo test --locked --manifest-path libmongocrypt-rs/Cargo.toml
 ```
 
-`phase1.py` builds the Rust `cdylib`, stages it under `libmongocrypt-rs/install/` with the reference headers for compilation, runs the unchanged Phase 0 probe in partial mode, and runs `interop.py` to exchange ciphertext in both directions. The headers describe the target ABI. See `build/candidate.json` for missing symbols.
+`phase1.py` builds the Rust `cdylib`, stages it under `libmongocrypt-rs/install/` with the reference headers for compilation, checks the full Phase 0 ABI manifest and probe trace, and runs `interop.py` to exchange ciphertext in both directions. See `build/candidate.json` for the inspected symbols and layout.
 
 ### Kani pilot
 
