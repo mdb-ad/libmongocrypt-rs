@@ -57,3 +57,20 @@ java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tl
 TLC generated 8,343 states, 2,681 distinct, depth 17. Safety, snapshot stability and progress
 passed. This models Rust's complete-round publication rule; the [ABI probe](../cache_probe.py)
 separately records the pinned C implementation's earlier visibility of individual keys.
+
+## AWS KMS fan-out and retries
+
+`AwsKms.tla` models an AWS-to-AWS rewrap with two children per round, static or
+driver-supplied credentials, partial feeds, out-of-order completion, and up to three
+retries per child. The parent cannot start encryption before all source keys decrypt,
+or publish results before all target wraps complete. The model checks progress under
+weak fairness with finite chunk sequences. It abstracts away signing, response bytes,
+wall-clock jitter, and native pointer lifetimes.
+
+```sh
+cd verification
+java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tlc-aws AwsKms.tla
+```
+
+TLC generated 2,659 states, 1,128 distinct, depth 25. Safety, the round barrier and
+progress passed. `aws_probe.py` and `mock_aws.py` exercise the concrete C ABI separately.
