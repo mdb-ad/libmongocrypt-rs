@@ -13,13 +13,19 @@ use mongocrypt::ctx::Algorithm;
 use mongodb::{
     Client, Namespace,
     bson::{Binary, RawBson, doc},
-    client_encryption::{ClientEncryption, LocalMasterKey, MasterKey},
+    client_encryption::{AwsMasterKey, ClientEncryption, LocalMasterKey, MasterKey},
 };
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    let uri = std::env::var("MONGO_URI")
-        .unwrap_or_else(|_| "mongodb://localhost:27017/?directConnection=true".to_string());
+    let mut args = std::env::args().skip(1);
+    let aws = args.next().as_deref() == Some("--aws");
+    let uri = if aws {
+        args.next().expect("expected disposable replica set URI")
+    } else {
+        std::env::var("MONGO_URI")
+            .unwrap_or_else(|_| "mongodb://localhost:27017/?directConnection=true".to_string())
+    };
     let client = Client::with_uri_str(&uri)
         .await
         .expect("failed to connect to local mongod");
@@ -29,20 +35,49 @@ async fn main() {
         .await
         .expect("ping failed");
 
-    // 96-byte local KMS master key.
-    let local_key: Vec<u8> = (0..96u8).collect();
+    let (provider, config, master) = if aws {
+        let access = std::env::var("MONGOC_TEST_AWS_ACCESS_KEY_ID")
+            .or_else(|_| std::env::var("FLE_AWS_KEY"))
+            .expect("AWS test key ID");
+        let secret = std::env::var("MONGOC_TEST_AWS_SECRET_ACCESS_KEY")
+            .or_else(|_| std::env::var("FLE_AWS_SECRET"))
+            .expect("AWS test secret");
+        let mut config = doc! {"accessKeyId":access, "secretAccessKey":secret};
+        if let Ok(token) = std::env::var("MONGOC_TEST_AWS_SESSION_TOKEN") {
+            config.insert("sessionToken", token);
+        }
+        let key = AwsMasterKey::builder()
+            .region("us-east-1")
+            .key(args.next().expect("expected test key ARN"))
+            .build();
+        (
+            mongocrypt::ctx::KmsProvider::aws(),
+            config,
+            MasterKey::Aws(key),
+        )
+    } else {
+        let key = Binary {
+            subtype: mongodb::bson::spec::BinarySubtype::Generic,
+            bytes: (0..96u8).collect(),
+        };
+        (
+            mongocrypt::ctx::KmsProvider::local(),
+            doc! {"key":key},
+            MasterKey::Local(LocalMasterKey::builder().build()),
+        )
+    };
 
     let alias = format!("driver-smoke-{}", mongodb::bson::oid::ObjectId::new());
     let client_encryption = ClientEncryption::new(
         client.clone(),
         Namespace::new("driver_smoke", "key_vault"),
-        [(mongocrypt::ctx::KmsProvider::local(), doc! { "key": Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: local_key.clone() } }, None)],
+        [(provider, config, None)],
     )
     .expect("failed to build ClientEncryption");
 
     // --- create_data_key ------------------------------------------------
     let key_id = client_encryption
-        .create_data_key(MasterKey::Local(LocalMasterKey::builder().build()))
+        .create_data_key(master)
         .key_alt_names(vec![alias.clone()])
         .await
         .expect("create_data_key failed");

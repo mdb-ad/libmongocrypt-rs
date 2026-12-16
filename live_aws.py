@@ -56,8 +56,7 @@ def worker(peer, uri, operation):
     print('PASS live AWS', peer, operation, flush=True)
 
 
-def native(uri, prefix, script):
-    exe = BUILD / 'aws-c-smoke'
+def native(uri, prefix, script, driver, exe):
     # macOS removes DYLD_* on entry to /bin/zsh. Set them in the worker.
     script += 'export DYLD_LIBRARY_PATH="$1" DYLD_PRINT_LIBRARIES=1\nshift\nexec "$@"'
     paths = os.pathsep.join(map(str, [prefix / 'lib', BSON / 'lib']))
@@ -67,8 +66,8 @@ def native(uri, prefix, script):
     images = [line for line in result.stderr.splitlines() if '/libmongocrypt.' in line and line.endswith('.dylib')]
     if result.returncode or len(images) != 1 or not images[0].endswith(str((prefix / 'lib' / LIB).resolve())):
         failure = re.search(r'AWS smoke failed at line \d+ \(domain \d+, code \d+\)', result.stderr)
-        raise SystemExit(failure[0] if failure else f'C driver AWS smoke failed or wrong image (exit {result.returncode})')
-    print('PASS native libmongoc AWS create, alias encrypt and local rewrap:', prefix, flush=True)
+        raise SystemExit(failure[0] if failure else f'{driver} AWS smoke failed or wrong image (exit {result.returncode})')
+    print('PASS native', driver, 'AWS smoke:', prefix, flush=True)
 
 
 def main():
@@ -76,12 +75,17 @@ def main():
     subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', BSON / 'include/libbson-1.0',
                     '-I', BSON / 'include/libmongoc-1.0', '-L', BSON / 'lib', ROOT / 'driver-smoke/client.c',
                     '-lmongoc-1.0', '-lbson-1.0', '-o', BUILD / 'aws-c-smoke'], check=True)
+    smoke = ROOT / 'driver-smoke'
+    subprocess.run(['cargo', 'build', '--locked'], cwd=smoke, check=True,
+                   env=dict(os.environ, MONGOCRYPT_LIB_DIR=str(REFERENCE / 'lib'),
+                            CARGO_TARGET_DIR=str(smoke / 'target'), CC=CC))
     # The server never receives the sourced environment. Neither credentials
     # nor signed requests are passed in argv, written to disk or logged.
     with replica_set() as (uri, _):
         script = 'set +x\nsource ./secrets-export.sh >/dev/null 2>&1 || exit 2\n'
-        for prefix in (REFERENCE, ROOT / 'install'):
-            native(uri, prefix, script)
+        for driver, exe in [('libmongoc', BUILD / 'aws-c-smoke'), ('Rust driver', smoke / 'target/debug/driver-smoke')]:
+            for prefix in (REFERENCE, ROOT / 'install'):
+                native(uri, prefix, script, driver, exe)
         for peer, operation in [('rust', 'write'), ('c', 'read'), ('c', 'write'), ('rust', 'rewrap')]:
             env = os.environ.copy()
             env.pop('PYMONGOCRYPT_LIB', None)
