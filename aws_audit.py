@@ -78,7 +78,14 @@ def select(focus):
 
 def describe(detail):
     # Never persist exception text, request/response material or entity contents.
-    reasons = ['SERVER-39395', 'SERVER-40829', 'symbol type',
+    reasons = ['SERVER-39395', 'SERVER-40829', 'symbol type', 'must contain',
+               'AKV10032', 'AKV10022', 'AKV10025', 'AKV10003', 'AKV100', 'invalid_token',
+               'AADSTS7000222', 'AADSTS7000215', 'AADSTS', 'invalid_client', 'invalid_grant',
+               'Unauthorized', 'Forbidden', 'AccessDenied', 'PERMISSION_DENIED', 'UNAUTHENTICATED',
+               'certificate verify failed', 'CERTIFICATE_VERIFY_FAILED', 'nodename nor servname',
+               'Connection refused', 'Connection reset', 'Network is unreachable', 'name resolution',
+               'KMS request failed', 'KMS response parser', 'HTTP status=401', 'HTTP status=404',
+               'OAuth response invalid', 'authentication failed', 'error constructing KMS message',
                'AccessDenied', 'ExpiredToken', 'InvalidSignature', 'InvalidCiphertext', 'NotFoundException',
                'UnrecognizedClient', 'server version', 'runOnRequirements', 'unsupported operation',
                'timed out', 'HTTP status=400', 'HTTP status=403', 'not all keys', 'malformed ciphertext',
@@ -89,31 +96,28 @@ def describe(detail):
     return location + ' ' + next((s for s in reasons if s.lower() in detail.lower()), 'unclassified')
 
 
-def rust_symbol(peer, uri, exe):
-    """Use the vendored unified runner for BSON Symbol, unsupported by PyMongo."""
+def rust_case(peer, uri, exe, path, description, fixture):
+    """Run a case unsupported by PyMongo, forwarding only its own fixture."""
     from phase0 import LIB, REFERENCE
     from rust_bulk import DRIVER
-    path = SPECS / 'unified/types.json'
-    vendor = DRIVER.parent / 'spec/client-side-encryption/unified/types.json'
+    vendor = DRIVER.parent / 'spec/client-side-encryption/unified' / path.name
     assert json.loads(vendor.read_text()) == json.loads(path.read_text())
     prefix = REFERENCE if peer == 'c' else ROOT / 'install'
     analyzer = BUILD / {'9.0': 'analyzer9', '8.0': 'analyzer'}[SERVER] / 'lib'
-    # Supply just the AWS fixture and inert values for the driver's other
-    # registry entries. Do not forward a sourced shell environment wholesale.
     env = dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], MONGODB_URI=uri,
-               TEST_FILE=path.name, TEST_DESCRIPTION='type=symbol', CARGO_MANIFEST_DIR=str(DRIVER),
+               TEST_FILE=path.name, TEST_DESCRIPTION=description, CARGO_MANIFEST_DIR=str(DRIVER),
                DYLD_PRINT_LIBRARIES='1', DYLD_LIBRARY_PATH=str(prefix / 'lib'),
                CRYPT_SHARED_LIB_PATH=str(analyzer / 'mongo_crypt_v1.dylib'),
-               FLE_AWS_KEY=os.environ['FLE_AWS_KEY'], FLE_AWS_SECRET=os.environ['FLE_AWS_SECRET'],
                CSFLE_LOCAL_KEY='A' * 128, CSFLE_TLS_CERT_DIR=str(BUILD), LOG_UNCAPTURED=os.devnull)
-    for field in ('AZURE_TENANTID', 'AZURE_CLIENTID', 'AZURE_CLIENTSECRET', 'GCP_EMAIL', 'GCP_PRIVATEKEY'):
+    for field in ('AWS_KEY','AWS_SECRET','AZURE_TENANTID', 'AZURE_CLIENTID', 'AZURE_CLIENTSECRET', 'GCP_EMAIL', 'GCP_PRIVATEKEY'):
         env['FLE_' + field] = 'unused'
+    env.update(fixture)
     result = subprocess.run([exe, 'test::csfle_skip_local::spec::run_unified', '--exact', '--nocapture'],
                             cwd=DRIVER, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=60)
     images = [s for s in result.stdout.splitlines() if '/libmongocrypt.' in s and s.endswith('.dylib')]
     assert len(images) == 1 and images[0].endswith(str((prefix / 'lib' / LIB).resolve()))
-    assert 'Executing type=symbol' in result.stdout
+    assert 'Executing ' + description in result.stdout
     if result.returncode or '1 passed' not in result.stdout:
         return ['fail', describe(result.stdout)]
     return ['pass', 'Rust driver']
@@ -122,6 +126,9 @@ def rust_symbol(peer, uri, exe):
 def worker(peer, uri, mode, exe):
     from pymongo.uri_parser import parse_uri
     image(peer)
+    if mode in ('azure', 'gcp'):
+        from cloud_audit import exercise
+        return exercise(mode, uri, describe, lambda path, desc, fixture: rust_case(peer, uri, exe, path, desc, fixture))
     aws = configure()
     if mode == 'corpus':
         from aws_corpus import exercise
@@ -133,7 +140,8 @@ def worker(peer, uri, mode, exe):
                             progress=lambda *args, **kwargs: None) if docs else {}
     symbol = 'types/test_type=symbol'
     if symbol in results and results[symbol][0] == 'skip':
-        results[symbol] = rust_symbol(peer, uri, exe)
+        results[symbol] = rust_case(peer, uri, exe, SPECS / 'unified/types.json', 'type=symbol',
+                                    {k: os.environ[k] for k in ('FLE_AWS_KEY', 'FLE_AWS_SECRET')})
     return {'cases': {**results, **skipped}, 'projected': projected}
 
 
@@ -165,7 +173,7 @@ def launch(peer, mode, exe):
         if proc.returncode == 3:
             error = json.loads(proc.stdout)
             raise SystemExit(f'{peer}: {error}')
-        raise SystemExit(f'{peer} AWS worker failed (exit {proc.returncode})')
+        raise SystemExit(f'{peer} {mode} worker failed (exit {proc.returncode})')
     return json.loads(proc.stdout)
 
 
@@ -174,12 +182,13 @@ def audit(mode):
     if focus and not re.fullmatch(r'[\w-]+', focus):
         raise SystemExit('expected a fixture stem')
     exe = ''
-    if mode == 'audit' and focus in ('', 'types'):
+    if (mode == 'audit' and focus in ('', 'types')) or (mode in ('azure', 'gcp') and focus in ('', 'accessToken-' + mode)):
         from rust_bulk import build
         exe = build()
     with ThreadPoolExecutor(2) as pool:
         c, rust = pool.map(lambda p: launch(p, mode, exe), ('c', 'rust'))
-    output = BUILD / f'aws-{mode}-{SERVER}{"-" + focus if focus else ""}.json'
+    group = mode if mode in ('azure', 'gcp') else 'aws-' + mode
+    output = BUILD / f'{group}-{SERVER}{"-" + focus if focus else ""}.json'
     output.write_text(json.dumps({'c': c, 'rust': rust}, indent=2))
     if mode == 'corpus':
         print('C / Rust corpus:', c, rust)

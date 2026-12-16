@@ -104,7 +104,7 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] in (['--audit'], ['--corpus']):
+    if sys.argv[1:] in (['--audit'], ['--corpus'], ['--azure'], ['--gcp']):
         from aws_audit import audit
         audit(sys.argv[1][2:])
     elif len(sys.argv) == 1:
