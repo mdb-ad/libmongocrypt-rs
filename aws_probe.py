@@ -28,6 +28,7 @@ def bind(lib):
     pair = [c.c_char_p, c.c_int32]
     for name, result, args in [
         ('setopt_kms_providers', c.c_bool, [BIN]),
+        ('status', c.c_bool, [PTR]),
         ('setopt_kms_provider_aws', c.c_bool, pair * 2),
         ('setopt_use_need_kms_credentials_state', None, []),
         ('setopt_retry_kms', c.c_bool, [c.c_bool]),
@@ -143,6 +144,20 @@ def provide(lib, ctx):
     assert lib.dll.mongocrypt_ctx_provide_kms_providers(ctx, lib.data_binary(BSON.encode({'aws': CREDS})))
 
 
+def require_opt_in(lib):
+    d = lib.dll
+    handle = d.mongocrypt_new()
+    status = d.mongocrypt_status_new()
+    try:
+        assert d.mongocrypt_setopt_kms_providers(handle, lib.data_binary(BSON.encode({'aws': {}})))
+        assert not d.mongocrypt_init(handle)
+        assert not d.mongocrypt_status(handle, status)
+        assert d.mongocrypt_status_message(status, None) == b'on-demand credentials not enabled'
+    finally:
+        d.mongocrypt_status_destroy(status)
+        d.mongocrypt_destroy(handle)
+
+
 def create(lib, handle, name, master, legacy, demand):
     d = lib.dll
     with context(lib, handle) as ctx:
@@ -246,6 +261,7 @@ if __name__ == '__main__':
     ref, rust = Lib(REFERENCE), Lib(ROOT / 'install')
     for lib in (ref, rust):
         bind(lib)
+        require_opt_in(lib)
         print(lib.path, lib.version())
     for opts in ({}, {'name': 'aws:blue'}, {'legacy': True}, {'demand': True}):
         a, b = (exercise(lib, **opts) for lib in (ref, rust))

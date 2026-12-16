@@ -206,6 +206,9 @@ export! {fn mongocrypt_init(p:*mut Crypt) -> bool {
     if c.status.0.is_some() {return false;}
     if c.initialized {return c.status.fail("already initialized");}
     if c.providers.is_empty() {return c.status.fail("no kms provider set");}
+    if !c.credentials_state && matches!(c.providers.get("aws"), Some(keys::Provider::Aws(None))){
+        return c.status.fail("on-demand credentials not enabled");
+    }
     if let Some(name)=c.analysis.conflict(){
         let message=format!("{name} is present in both schema_map and encrypted_field_config_map");
         return c.status.fail(&message);
@@ -213,7 +216,6 @@ export! {fn mongocrypt_init(p:*mut Crypt) -> bool {
     let analysis=match crate::command::AnalysisConfig::new(std::mem::take(&mut c.analysis)) {
         Ok(cfg)=>cfg,Err(e)=>return c.status.fail(e),
     };
-    if !c.credentials_state && matches!(c.providers.get("aws"), Some(keys::Provider::Aws(None))){return c.status.fail("aws credentials unset");}
     let mut client=Client::new(std::mem::take(&mut c.providers),std::mem::take(&mut c.backend),c.ttl.unwrap_or(60000),analysis);
     client.retry=c.retry;
     c.client=Some(Arc::new(client));
