@@ -71,7 +71,6 @@ pub(crate) struct Core {
     pub(crate) ctr_decrypt: Option<CbcOp>,
     #[allow(dead_code)]
     pub(crate) ecb_encrypt: Option<CbcOp>,
-    #[allow(dead_code)]
     pub(crate) sign_rsaes_pkcs1_v1_5: Option<MacOp>,
 }
 
@@ -81,6 +80,9 @@ pub(crate) struct Core {
 pub(crate) struct Backend(Arc<Core>);
 
 impl Backend {
+    pub(crate) fn rsa_signer(&self) -> Option<&MacOp> {
+        self.0.sign_rsaes_pkcs1_v1_5.as_ref()
+    }
     /// Replace the entire callback set (used by `mongocrypt_setopt_crypto_hooks`).
     pub(crate) fn install(&mut self, core: Core) {
         self.0 = Arc::new(core);

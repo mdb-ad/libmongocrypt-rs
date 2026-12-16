@@ -10,9 +10,10 @@
 //! byte buffers wrapped in `Zeroizing` and are never copied into errors or
 //! logs.
 
+use crate::crypto::{Backend, MacOp};
 use crate::oauth::{CloudKey, Identity, host};
 use crate::{Bytes, Result};
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -28,6 +29,50 @@ type KmsResponseParser = *mut core::ffi::c_void;
 const MAX_CHUNK: i32 = 1024;
 
 unsafe extern "C" {
+    fn kms_request_opt_set_crypto_hook_sign_rsaes_pkcs1_v1_5(
+        opt: KmsRequestOpt,
+        callback: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            usize,
+            *const c_char,
+            usize,
+            *mut u8,
+        ) -> bool,
+        ctx: *mut c_void,
+    );
+    fn kms_gcp_request_oauth_new(
+        host: *const c_char,
+        email: *const c_char,
+        audience: *const c_char,
+        scope: *const c_char,
+        key: *const c_char,
+        len: usize,
+        opt: KmsRequestOpt,
+    ) -> KmsRequest;
+    fn kms_gcp_request_encrypt_new(
+        host: *const c_char,
+        token: *const c_char,
+        project: *const c_char,
+        location: *const c_char,
+        ring: *const c_char,
+        key: *const c_char,
+        version: *const c_char,
+        data: *const u8,
+        len: usize,
+        opt: KmsRequestOpt,
+    ) -> KmsRequest;
+    fn kms_gcp_request_decrypt_new(
+        host: *const c_char,
+        token: *const c_char,
+        project: *const c_char,
+        location: *const c_char,
+        ring: *const c_char,
+        key: *const c_char,
+        data: *const u8,
+        len: usize,
+        opt: KmsRequestOpt,
+    ) -> KmsRequest;
     fn kms_message_init() -> i32;
     fn kms_message_cleanup();
 
@@ -332,10 +377,61 @@ fn request(provider: usize, build: impl FnOnce(KmsRequestOpt) -> KmsRequest) -> 
 }
 
 const AZURE: usize = 1;
+const GCP: usize = 2;
 
-pub fn authenticate(identity: &Identity, domain: &str) -> Result<Bytes> {
+unsafe extern "C" fn rsa(
+    ctx: *mut c_void,
+    key: *const c_char,
+    key_len: usize,
+    input: *const c_char,
+    len: usize,
+    out: *mut u8,
+) -> bool {
+    // SAFETY: kms_gcp_request_oauth_new invokes this synchronously, with our
+    // borrowed MacOp, the DER key, the JWT signing input and a 256-byte output
+    // (KMS_SIGN_RSAES_PKCS1_V1_5_OUTLEN). Never unwind through C.
+    std::panic::catch_unwind(|| unsafe {
+        let sign = &*ctx.cast::<MacOp>();
+        sign(
+            std::slice::from_raw_parts(key.cast(), key_len),
+            std::slice::from_raw_parts(input.cast(), len),
+            std::slice::from_raw_parts_mut(out, 256),
+        )
+        .is_ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn authenticate(identity: &Identity, domain: &str, backend: &Backend) -> Result<Bytes> {
     let hostname = param(host(identity.authority()?))?;
     match identity {
+        Identity::Gcp {
+            email, private_key, ..
+        } => {
+            let audience = param(&format!("https://{}/token", host(identity.authority()?)))?;
+            let scope = param(&format!("https://www.{domain}/auth/cloudkms"))?;
+            let email = param(email)?;
+            // SAFETY: options, callback and parameters all outlive the native
+            // constructor. The private key is binary and length-delimited.
+            request(GCP, |opt| unsafe {
+                if let Some(signer) = backend.rsa_signer() {
+                    kms_request_opt_set_crypto_hook_sign_rsaes_pkcs1_v1_5(
+                        opt,
+                        rsa,
+                        std::ptr::from_ref(signer).cast_mut().cast(),
+                    );
+                }
+                kms_gcp_request_oauth_new(
+                    hostname.as_ptr(),
+                    email.as_ptr(),
+                    audience.as_ptr(),
+                    scope.as_ptr(),
+                    private_key.as_ptr().cast(),
+                    private_key.len(),
+                    opt,
+                )
+            })
+        }
         Identity::Bearer(_) => Err("unexpected OAuth request"),
         Identity::Azure {
             tenant,
@@ -364,6 +460,48 @@ pub fn cloud_key(target: &CloudKey, token: &str, encrypt: bool, data: &[u8]) -> 
     let hostname = param(host(target.authority()))?;
     let token = param(token)?;
     match target {
+        CloudKey::Gcp {
+            project,
+            location,
+            ring,
+            key,
+            version,
+            ..
+        } => {
+            let (project, location, ring, key) =
+                (param(project)?, param(location)?, param(ring)?, param(key)?);
+            let version = version.as_deref().map(param).transpose()?;
+            // SAFETY: all inputs are live for the synchronous call; decrypt
+            // addresses a CryptoKey, only encrypt may target a specific version.
+            request(GCP, |opt| unsafe {
+                if encrypt {
+                    kms_gcp_request_encrypt_new(
+                        hostname.as_ptr(),
+                        token.as_ptr(),
+                        project.as_ptr(),
+                        location.as_ptr(),
+                        ring.as_ptr(),
+                        key.as_ptr(),
+                        version.as_ref().map_or(std::ptr::null(), Secret::as_ptr),
+                        data.as_ptr(),
+                        data.len(),
+                        opt,
+                    )
+                } else {
+                    kms_gcp_request_decrypt_new(
+                        hostname.as_ptr(),
+                        token.as_ptr(),
+                        project.as_ptr(),
+                        location.as_ptr(),
+                        ring.as_ptr(),
+                        key.as_ptr(),
+                        data.as_ptr(),
+                        data.len(),
+                        opt,
+                    )
+                }
+            })
+        }
         CloudKey::Azure { key, version, .. } => {
             let key = param(key)?;
             let version = version.as_deref().map(param).transpose()?;

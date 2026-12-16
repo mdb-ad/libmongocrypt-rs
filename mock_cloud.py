@@ -5,6 +5,8 @@ import os
 from collections import Counter
 
 from bson import BSON
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from pymongocrypt.options import MongoCryptOptions
 from pymongocrypt.synchronous.explicit_encrypter import ExplicitEncrypter
 from pymongocrypt.synchronous.state_machine import run_state_machine
@@ -14,6 +16,7 @@ from python_smoke import DET, Vault
 
 AZURE = {'tenantId': 'tenant', 'clientId': 'client', 'clientSecret': 'synthetic'}
 VAULT = {'keyVaultEndpoint': 'demo.vault.azure.net', 'keyName': 'demo'}
+GCP_KEY = {'projectId': 'demo', 'location': 'global', 'keyRing': 'ring', 'keyName': 'key'}
 
 
 class Cloud(Vault):
@@ -36,10 +39,17 @@ class Cloud(Vault):
                 blob = os.urandom(256)
                 self.wrapped[blob] = base64.urlsafe_b64decode(request['value'] + '==')
                 result = {'value': base64.urlsafe_b64encode(blob).decode().rstrip('=')}
-            else:
-                assert b'/unwrapkey?' in path
+            elif b'/unwrapkey?' in path:
                 blob = base64.urlsafe_b64decode(request['value'] + '==')
                 result = {'value': base64.urlsafe_b64encode(self.wrapped[blob]).decode()}
+            elif path.endswith(b':encrypt'):
+                blob = os.urandom(160)
+                self.wrapped[blob] = base64.b64decode(request['plaintext'])
+                result = {'ciphertext': base64.b64encode(blob).decode()}
+            else:
+                assert path.endswith(b':decrypt')
+                blob = base64.b64decode(request['ciphertext'])
+                result = {'plaintext': base64.b64encode(self.wrapped[blob]).decode()}
         data = json.dumps(result).encode()
         response = b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(data) + data
         while response:
@@ -52,8 +62,13 @@ class Cloud(Vault):
 
 def exercise():
     vault = Cloud()
-    providers = {'azure': AZURE, 'azure:other': AZURE}
-    masters = {'azure': VAULT, 'azure:other': VAULT}
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    der = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8,
+                            serialization.NoEncryption())
+    gcp = {'email': 'test@example.com', 'privateKey': der}
+    providers = {'azure': AZURE, 'azure:other': AZURE, 'gcp': gcp,
+                 'gcp:other': dict(gcp, privateKey=base64.b64encode(der).decode())}
+    masters = {'azure': VAULT, 'azure:other': VAULT, 'gcp': GCP_KEY, 'gcp:other': GCP_KEY}
     opts = MongoCryptOptions(providers)
     enc = ExplicitEncrypter(vault, opts)
     encrypted = []
@@ -72,6 +87,19 @@ def exercise():
     assert vault.auth == {name: 2 for name in masters}
     enc.close()
     print('PASS two cold keys per provider, OAuth reuse, named isolation and nested decrypt:', list(masters))
+    for provider in ('azure', 'gcp'):
+        enc = ExplicitEncrypter(vault, opts)
+        updates = BSON(enc.rewrap_many_data_key({}, provider, masters[provider].copy())).decode()['v']
+        assert {update['_id'] for update in updates} == set(vault.docs)
+        for update in updates:
+            assert update['masterKey']['provider'] == provider
+            vault.docs[update['_id']].update(update)
+        enc.close()
+        enc = ExplicitEncrypter(vault, opts)
+        with enc.mongocrypt.decryption_context(batch) as ctx:
+            assert run_state_machine(ctx, vault) == result
+        enc.close()
+        print('PASS rewrap all keys to', provider, 'and cold decrypt')
 
 
 if __name__ == '__main__':

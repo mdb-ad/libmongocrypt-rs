@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     Id,
-    kms::{Action, Protocol},
+    kms::Action,
     kms_message,
     oauth::{Grant, Identity, Scope, Token},
     provider::Target,
@@ -119,12 +119,13 @@ impl Context {
             if let Some(token) = token {
                 self.batch.tokens.insert(scope, token);
             } else {
-                let message = kms_message::authenticate(identity, &scope.domain)?;
+                let message =
+                    kms_message::authenticate(identity, &scope.domain, &self.client.backend)?;
                 let child = Child::request(
                     &master.name,
                     identity.authority()?,
                     message,
-                    Protocol::Azure,
+                    key.protocol(),
                     Action::Auth,
                     self.client.retry,
                 )?;
@@ -161,7 +162,7 @@ impl Context {
                         &master.name,
                         key.authority(),
                         message,
-                        Protocol::Azure,
+                        key.protocol(),
                         action,
                         self.client.retry,
                     )?

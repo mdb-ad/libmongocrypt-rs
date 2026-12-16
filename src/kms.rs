@@ -29,6 +29,7 @@ enum State {
 pub enum Protocol {
     Aws,
     Azure,
+    Gcp,
 }
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -52,8 +53,9 @@ struct Exchange {
 struct Reply<'a> {
     #[serde(rename = "CiphertextBlob")]
     ciphertext_blob: Option<&'a str>,
-    #[serde(rename = "Plaintext")]
+    #[serde(rename = "Plaintext", alias = "plaintext")]
     plaintext: Option<&'a str>,
+    ciphertext: Option<&'a str>,
     value: Option<&'a str>,
     access_token: Option<&'a str>,
 }
@@ -93,6 +95,7 @@ impl Exchange {
                 && match self.protocol {
                     Protocol::Aws => matches!(status, 408 | 429 | 500 | 502 | 503 | 509),
                     Protocol::Azure => matches!(status, 408 | 429 | 500 | 502 | 503 | 504),
+                    Protocol::Gcp => matches!(status, 408 | 429 | 500..=599),
                 };
             if retryable && self.attempts < 3 {
                 return Ok(self.retry()?);
@@ -134,6 +137,8 @@ impl Exchange {
             (Protocol::Aws, Action::Encrypt) => (reply.ciphertext_blob, "CiphertextBlob"),
             (Protocol::Aws, Action::Decrypt) => (reply.plaintext, "Plaintext"),
             (Protocol::Azure, _) => (reply.value, "value"),
+            (Protocol::Gcp, Action::Encrypt) => (reply.ciphertext, "ciphertext"),
+            (Protocol::Gcp, Action::Decrypt) => (reply.plaintext, "plaintext"),
         };
         let value = value.ok_or_else(|| {
             format!("KMS JSON response does not include field '{field}'. HTTP status=200.")
