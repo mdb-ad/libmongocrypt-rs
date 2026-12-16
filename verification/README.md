@@ -74,3 +74,20 @@ java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tl
 
 TLC generated 2,659 states, 1,128 distinct, depth 25. Safety, the round barrier and
 progress passed. `aws_probe.py` and `mock_aws.py` exercise the concrete C ABI separately.
+
+## Concurrent OAuth cache
+
+`OAuth.tla` explores two contexts with either shared or distinct provider identities.
+It models independently completed token acquisitions, failure, expiry, and use of a pinned
+token. A cache hit cannot switch provider or generation while the operation is using it.
+The model abstracts each provider/scope pair to one identity; the Rust tests additionally
+check scope separation and the five-second early eviction margin.
+
+```sh
+cd verification
+java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tlc-oauth OAuth.tla
+```
+
+TLC explored 922 generated states, 384 distinct states, depth 9. Provider isolation,
+snapshot stability and progress under weak fairness passed. This is a bounded control-flow
+check, not a proof of token authenticity, the underlying crypto or HTTP behavior.
