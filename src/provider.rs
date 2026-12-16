@@ -56,6 +56,10 @@ impl Credentials {
 }
 
 pub fn endpoint(input: &str) -> Parsed<String> {
+    parse_endpoint(input, false)
+}
+
+fn parse_endpoint(input: &str, allow_single_label: bool) -> Parsed<String> {
     let invalid = "Invalid endpoint";
     let input = input.strip_prefix("https://").unwrap_or(input);
     let authority = input.strip_suffix('/').unwrap_or(input);
@@ -78,7 +82,7 @@ pub fn endpoint(input: &str) -> Parsed<String> {
     {
         return Err(invalid.into());
     }
-    if !host.contains('.') {
+    if !allow_single_label && !host.contains('.') {
         return Err(format!(
             "Invalid endpoint, expected dot separator in host, but got: {authority}"
         ));
@@ -97,6 +101,55 @@ pub enum Target {
     Local,
     Aws(AwsKey),
     Cloud(oauth::CloudKey),
+    Kmip(KmipKey),
+}
+
+#[derive(Clone)]
+pub struct KmipKey {
+    pub endpoint: Option<String>,
+    pub id: Option<String>,
+    pub delegated: bool,
+}
+
+fn kmip_endpoint(doc: &RawDocument) -> Parsed<Option<String>> {
+    doc.get("endpoint")
+        .map_err(|_| "invalid BSON")?
+        .map(|v| parse_endpoint(v.as_str().ok_or("expected UTF-8 endpoint")?, true))
+        .transpose()
+}
+
+pub fn kmip_provider(doc: &RawDocument) -> Parsed<String> {
+    let authority = kmip_endpoint(doc)?.ok_or("expected endpoint endpoint")?;
+    allowed(doc, &["endpoint"])?;
+    Ok(authority)
+}
+
+impl KmipKey {
+    fn parse(doc: &RawDocument) -> Parsed<Self> {
+        let endpoint = kmip_endpoint(doc)?;
+        let id = doc
+            .get("keyId")
+            .map_err(|_| "invalid BSON")?
+            .map(|v| {
+                v.as_str()
+                    .filter(|id| !id.contains('\0'))
+                    .map(str::to_owned)
+                    .ok_or("expected UTF-8 keyId")
+            })
+            .transpose()?;
+        let delegated = doc
+            .get("delegated")
+            .map_err(|_| "invalid BSON")?
+            .map(|v| v.as_bool().ok_or("expected bool delegated"))
+            .transpose()?
+            .unwrap_or(false);
+        allowed(doc, &["provider", "endpoint", "keyId", "delegated"])?;
+        Ok(Self {
+            endpoint,
+            id,
+            delegated,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -149,6 +202,12 @@ impl Master {
     pub fn parse(bytes: &[u8]) -> Parsed<Self> {
         let doc = keys::document(bytes)?;
         let name = doc.get_str("provider").map_err(|_| "expected provider")?;
+        if keys::named(name, "kmip") {
+            return Ok(Self {
+                name: name.into(),
+                target: Target::Kmip(KmipKey::parse(doc)?),
+            });
+        }
         if oauth::supported(name) {
             return Ok(Self {
                 name: name.into(),
@@ -174,6 +233,17 @@ impl Master {
     }
     pub fn document(&self) -> RawDocumentBuf {
         let mut doc = rawdoc! {"provider":self.name.as_str()};
+        if let Target::Kmip(key) = &self.target {
+            if let Some(endpoint) = &key.endpoint {
+                doc.append(cstr!("endpoint"), endpoint.as_str());
+            }
+            if key.delegated {
+                doc.append(cstr!("delegated"), true);
+            }
+            if let Some(id) = &key.id {
+                doc.append(cstr!("keyId"), id.as_str());
+            }
+        }
         if let Target::Cloud(key) = &self.target {
             key.append(&mut doc);
         }
@@ -191,6 +261,22 @@ impl Master {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kmip_master_options() {
+        let doc = rawdoc! {"provider":"kmip:other","endpoint":"localhost:6000","delegated":true,"keyId":"abc"};
+        assert_eq!(
+            Master::parse(doc.as_bytes()).unwrap().document().as_bytes(),
+            doc.as_bytes()
+        );
+        let doc = rawdoc! {"provider":"kmip","delegated":false,"keyId":"1"};
+        assert_eq!(
+            Master::parse(doc.as_bytes()).unwrap().document().as_bytes(),
+            rawdoc! {"provider":"kmip","keyId":"1"}.as_bytes()
+        );
+        assert!(Master::parse(rawdoc! {"provider":"kmip","delegated":1}.as_bytes()).is_err());
+        assert!(kmip_provider(&rawdoc! {"endpoint":"localhost"}).is_ok());
+        assert!(endpoint("localhost").is_err());
+    }
     #[test]
     fn named_master_roundtrip() {
         let doc = rawdoc! {"provider":"aws:blue","region":"us-east-1","key":"alias/demo","endpoint":"kms.example.com:8443"};

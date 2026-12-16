@@ -22,6 +22,7 @@ pub enum Provider {
     Deferred,
     Aws(Credentials),
     Cloud(oauth::Identity),
+    Kmip(String),
 }
 impl Provider {
     pub fn deferred(&self) -> bool {
@@ -66,7 +67,10 @@ pub fn providers(bytes: &[u8]) -> std::result::Result<Providers, String> {
             .as_document()
             .ok_or("expected KMS provider document")?;
         let doc = document(doc.as_bytes())?;
-        if named(name.as_str(), "aws") || oauth::supported(name.as_str()) {
+        if named(name.as_str(), "aws")
+            || oauth::supported(name.as_str())
+            || named(name.as_str(), "kmip")
+        {
             let creds = if doc.iter().next().is_none() {
                 if name.as_str().contains(':') {
                     return Err(format!(
@@ -78,6 +82,8 @@ pub fn providers(bytes: &[u8]) -> std::result::Result<Providers, String> {
             } else {
                 let parsed = if named(name.as_str(), "aws") {
                     Credentials::parse(doc).map(Provider::Aws)
+                } else if named(name.as_str(), "kmip") {
+                    crate::provider::kmip_provider(doc).map(Provider::Kmip)
                 } else {
                     oauth::Identity::parse(name.as_str(), doc).map(Provider::Cloud)
                 };
