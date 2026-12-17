@@ -1,6 +1,6 @@
 """Exercise the unmodified PyMongoCrypt binding and cross-read local C keys."""
 import base64
-from pathlib import Path
+from repo_paths import ROOT
 
 from bson import BSON, json_util
 from pymongocrypt import crypto
@@ -12,7 +12,7 @@ from pymongocrypt.synchronous.state_machine import MongoCryptCallback, run_state
 
 from interop import Crypt, Lib, REFERENCE, decrypt_explicit
 
-DATA = Path(__file__).resolve().parent.parent / 'libmongocrypt/test/data'
+DATA = ROOT.parent / 'libmongocrypt/test/data'
 DET = 'AEAD_AES_256_CBC_HMAC_SHA_512-Deterministic'
 RANDOM = 'AEAD_AES_256_CBC_HMAC_SHA_512-Random'
 

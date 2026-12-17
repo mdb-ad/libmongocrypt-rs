@@ -13,7 +13,7 @@ from pymongo.encryption import Algorithm, ClientEncryption, QueryType
 from pymongo.encryption_options import AutoEncryptionOpts
 from pymongocrypt.binding import libmongocrypt_version
 
-ROOT = Path(__file__).resolve().parent
+from repo_paths import ROOT
 PROVIDERS = {'local': {'key': bytes(range(96))}}
 VAULT = 'qeTrial.keys'
 

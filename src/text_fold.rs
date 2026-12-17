@@ -6,8 +6,8 @@
 //   libmongocrypt/src/unicode/diacritic-fold-map.c (unicode_codepoint_remove_diacritics)
 //
 // The fold tables in `text_fold_data.rs` (included below) are machine
-// extracted from those upstream C files by `gen_text_fold.py` at the crate
-// root; regenerate that file rather than editing it when the upstream maps
+// extracted from those upstream C files by `tools/gen_text_fold.py`;
+// regenerate that file rather than editing it when the upstream maps
 // change. No C code is compiled or linked at runtime.
 //
 // Provenance & license: the upstream files and the tables derived from them
@@ -145,7 +145,7 @@ mod tests {
 
     /// Exhaustive comparison against the C reference implementation.
     ///
-    /// `local_text.py` generates the C reference and runs this test.
+    /// `tools/local_text.py` generates the C reference and runs this test.
     #[test]
     #[ignore]
     fn exhaustive_against_c_reference() {
@@ -155,7 +155,7 @@ mod tests {
         );
         let data = std::fs::read_to_string(path).expect(
             "build/text_fold_c_reference.txt not found; \
-             run local_text.py first",
+             run tools/local_text.py first",
         );
         let mut checked = 0u64;
         for line in data.lines() {

@@ -15,16 +15,15 @@ import sys
 import tempfile
 
 import abi
+from repo_paths import BUILD, ROOT, TOOLS
 
 
-ROOT = Path(__file__).resolve().parent
 WORK = ROOT.parent
 SOURCE = WORK / 'libmongocrypt'
 REFERENCE = SOURCE / 'install'
 BSON = WORK / 'mongo-c-driver/install'
 FIXTURE = SOURCE / 'test/data/key-document-local.json'
-BUILD = ROOT / 'build'
-GOLD = ROOT / 'baseline' / f'{sys.platform}-{platform.machine()}'
+GOLD = TOOLS / 'baseline' / f'{sys.platform}-{platform.machine()}'
 MAC = sys.platform == 'darwin'
 LIB = 'libmongocrypt.dylib' if MAC else 'libmongocrypt.so'
 SONAME = 'libmongocrypt.0.dylib' if MAC else 'libmongocrypt.so.0'
@@ -50,7 +49,7 @@ def compare(label, expected, actual):
 def compile_client(prefix, name, *extra):
     exe = BUILD / name
     subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror',
-                    '-I', prefix / 'include/mongocrypt', ROOT / f'{name}.c',
+                    '-I', prefix / 'include/mongocrypt', TOOLS / f'{name}.c',
                     *extra, '-o', exe], check=True)
     return exe
 

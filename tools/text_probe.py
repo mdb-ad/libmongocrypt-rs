@@ -21,7 +21,7 @@ Coverage:
 * error parity for missing text options and out-of-bounds query lengths.
 
 Usage:
-    build/py312/bin/python text_probe.py [CANDIDATE_PREFIX]
+    build/py312/bin/python tools/text_probe.py [CANDIDATE_PREFIX]
 
 CANDIDATE_PREFIX defaults to the sibling install/ directory (the Rust
 candidate). Pass the C reference prefix (../libmongocrypt/install) to run

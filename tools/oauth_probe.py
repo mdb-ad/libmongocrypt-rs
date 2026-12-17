@@ -6,7 +6,7 @@ decrypt), provided access tokens, named KMS providers ("azure:blue",
 "gcp:red"), default and custom endpoints, option errors and HTTP failures.
 The GCP JWT (RS256) is verified independently with `cryptography`.
 
-Usage: build/py312/bin/python oauth_probe.py [REFERENCE_PREFIX]
+Usage: build/py312/bin/python tools/oauth_probe.py [REFERENCE_PREFIX]
 Pass the reference prefix to run the reference as its own candidate.
 """
 import base64

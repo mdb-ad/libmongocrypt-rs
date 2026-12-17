@@ -26,7 +26,7 @@ From `libmongocrypt-rs/` with the workspace compiler environment:
 ```sh
 RUSTFLAGS='--cfg cache_loom' cargo test --locked --lib cache_loom
 cargo test --locked --lib concurrent_real_analyzer -- --ignored
-build/py312/bin/python cache_probe.py
+build/py312/bin/python tools/cache_probe.py
 ```
 
 The test-only `cache_loom` switch replaces the engine's key-cache mutex with Loom's mutex.
@@ -55,7 +55,7 @@ java -XX:+UseParallelGC -cp ../build/tla2tools.jar tlc2.TLC -metadir ../build/tl
 ```
 
 TLC generated 8,343 states, 2,681 distinct, depth 17. Safety, snapshot stability and progress
-passed. This models Rust's complete-round publication rule; the [ABI probe](../cache_probe.py)
+passed. This models Rust's complete-round publication rule; the [ABI probe](../tools/cache_probe.py)
 separately records the pinned C implementation's earlier visibility of individual keys.
 
 ## AWS KMS fan-out and retries

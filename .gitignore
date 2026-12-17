@@ -1,7 +1,7 @@
 /build/
 /install/
 /target/
-/driver-smoke/target/
+/tools/driver-smoke/target/
 __pycache__/
 secrets-export.sh
 .env

@@ -12,8 +12,8 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parent
-BUILD = ROOT / 'build'
+from repo_paths import BUILD, ROOT, TOOLS
+
 SPECS = ROOT.parent / 'specifications/source/client-side-encryption/tests'
 RUST = ROOT / 'install/lib/libmongocrypt.dylib'
 SERVER = os.getenv('AUDIT_SERVER', '9.0')
@@ -166,7 +166,7 @@ if __name__ == '__main__':
         # PyMongo rejects encrypted client.bulk_write before calling either
         # library. Run this exact file via the Rust driver's unified runner.
         if not focus or focus == BULK:
-            subprocess.run([sys.executable, ROOT / 'rust_bulk.py'], check=True)
+            subprocess.run([sys.executable, TOOLS / 'rust_bulk.py'], check=True)
             if focus == BULK:
                 sys.exit(0)
         with ThreadPoolExecutor(2) as pool:

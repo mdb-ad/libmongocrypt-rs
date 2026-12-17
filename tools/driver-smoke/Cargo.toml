@@ -13,7 +13,7 @@ kmip = ["mongodb/openssl-tls"]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dependencies.mongodb]
-path = "../../mongo-rust-driver/driver"
+path = "../../../mongo-rust-driver/driver"
 features = ["in-use-encryption"]
 
 # Same source/version as the driver's dependency so cargo unifies them;

@@ -9,7 +9,7 @@ the final BSON. Cross-decrypt the randomized bulkWrite value and compare
 the deterministic tokens and surrounding document byte for byte.
 
 Usage:
-    python3 command_qe_probe.py [CANDIDATE_PREFIX]
+    python3 tools/command_qe_probe.py [CANDIDATE_PREFIX]
 
 The candidate defaults to the sibling ``install`` directory. Pass the
 reference prefix (../libmongocrypt/install) to verify the harness against

@@ -31,7 +31,7 @@ Reproducible setup (macOS, run from ``~/mongo``):
    .. code-block:: sh
 
       PYMONGOCRYPT_LIB="$PWD/install/lib/libmongocrypt.dylib" \\
-          build/py312/bin/python kmip_server.py
+          build/py312/bin/python tools/kmip_server.py
 
 The automatic-encryption leg needs a real ``crypt_shared`` analyzer; set
 ``CRYPT_SHARED`` (default: ``build/analyzer/lib/mongo_crypt_v1.dylib``).
@@ -56,7 +56,8 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+from repo_paths import ROOT
+
 DRIVERS_TOOLS = ROOT.parent / 'drivers-evergreen-tools'
 X509 = DRIVERS_TOOLS / '.evergreen' / 'x509gen'
 CSFLE = DRIVERS_TOOLS / '.evergreen' / 'csfle'

@@ -6,6 +6,7 @@ import sys
 
 from compat_audit import ROOT, RUST, image
 from phase0 import BSON, BUILD, CC, LIB, REFERENCE
+from repo_paths import SMOKE
 
 # Public test fixture used by _make_kms_masterkey in the C driver test suite.
 MASTER = {'region': 'us-east-1',
@@ -78,17 +79,16 @@ def native(uri, prefix, script, driver, exe):
 def main():
     from live_qe import replica_set
     subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', BSON / 'include/libbson-1.0',
-                    '-I', BSON / 'include/libmongoc-1.0', '-L', BSON / 'lib', ROOT / 'driver-smoke/client.c',
+                    '-I', BSON / 'include/libmongoc-1.0', '-L', BSON / 'lib', SMOKE / 'client.c',
                     '-lmongoc-1.0', '-lbson-1.0', '-o', BUILD / 'aws-c-smoke'], check=True)
-    smoke = ROOT / 'driver-smoke'
-    subprocess.run(['cargo', 'build', '--locked'], cwd=smoke, check=True,
+    subprocess.run(['cargo', 'build', '--locked'], cwd=SMOKE, check=True,
                    env=dict(os.environ, MONGOCRYPT_LIB_DIR=str(REFERENCE / 'lib'),
-                            CARGO_TARGET_DIR=str(smoke / 'target'), CC=CC))
+                            CARGO_TARGET_DIR=str(SMOKE / 'target'), CC=CC))
     # The server never receives the sourced environment. Neither credentials
     # nor signed requests are passed in argv, written to disk or logged.
     with replica_set() as (uri, _):
         script = 'set +x\nsource ./secrets-export.sh >/dev/null 2>&1 || exit 2\n'
-        for driver, exe in [('libmongoc', BUILD / 'aws-c-smoke'), ('Rust driver', smoke / 'target/debug/driver-smoke')]:
+        for driver, exe in [('libmongoc', BUILD / 'aws-c-smoke'), ('Rust driver', SMOKE / 'target/debug/driver-smoke')]:
             for prefix in (REFERENCE, ROOT / 'install'):
                 native(uri, prefix, script, driver, exe)
         for peer, operation in [('rust', 'write'), ('c', 'read'), ('c', 'write'), ('rust', 'rewrap')]:

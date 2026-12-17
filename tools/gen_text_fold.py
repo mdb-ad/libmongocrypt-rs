@@ -15,10 +15,10 @@ search. The folding loop handles ASCII before consulting the tables.
 
 Usage (run from the crate root, libmongocrypt-rs/):
 
-    python3 gen_text_fold.py [path/to/libmongocrypt/src/unicode]
+    python3 tools/gen_text_fold.py [path/to/libmongocrypt/src/unicode]
 
 The unicode source directory defaults to ../libmongocrypt/src/unicode
-relative to this script.
+relative to the crate root.
 
 Provenance & license: the tables are extracted from libmongocrypt
 (https://github.com/mongodb/libmongocrypt), which is licensed under the
@@ -31,10 +31,11 @@ the generated file by hand.
 import re
 import sys
 from pathlib import Path
+from repo_paths import ROOT
 
 CASE_MAP_C = "case-fold-map.c"
 DIACRITIC_MAP_C = "diacritic-fold-map.c"
-OUT_FILE = Path(__file__).parent / "src" / "text_fold_data.rs"
+OUT_FILE = ROOT / "src" / "text_fold_data.rs"
 
 # Matches e.g. `    case 0xb5: return 0x3bc;`
 ENTRY_RE = re.compile(r"case\s+0x([0-9a-fA-F]+)\s*:\s*return\s+0x([0-9a-fA-F]+)\s*;")
@@ -90,7 +91,7 @@ HEADER = """\
 
 
 def main() -> None:
-    unicode_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent.parent / "libmongocrypt" / "src" / "unicode"
+    unicode_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT.parent / "libmongocrypt" / "src" / "unicode"
     case_map = parse_map(unicode_dir / CASE_MAP_C)
     diacritic_map = parse_map(unicode_dir / DIACRITIC_MAP_C)
 

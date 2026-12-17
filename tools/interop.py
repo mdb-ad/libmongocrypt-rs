@@ -37,7 +37,7 @@ The exact C error statuses and the failing command are printed for the
 report. No network, no server, no non-stdlib imports.
 
 Usage:
-    python3 interop.py [CANDIDATE_PREFIX]
+    python3 tools/interop.py [CANDIDATE_PREFIX]
 
 CANDIDATE_PREFIX defaults to the sibling ``install`` directory of this
 script (../libmongocrypt-rs/install). Pass the C reference prefix
@@ -52,7 +52,8 @@ import struct
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+from repo_paths import ROOT
+
 WORK = ROOT.parent
 SOURCE = WORK / 'libmongocrypt'
 REFERENCE = SOURCE / 'install'

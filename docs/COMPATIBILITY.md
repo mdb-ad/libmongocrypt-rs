@@ -1,5 +1,8 @@
 # Driver compatibility audit
 
+The [development tools](../tools/) run from the repository root. See
+[Reproduce](#reproduce-from-libmongocrypt-rs) for setup and commands.
+
 Snapshot: macOS arm64, `specifications` at `eb2ee1e529cf1c2fbf8bd54c32dc32c644306d0d`.
 The live comparison uses PyMongo 4.20.3's synchronous unified runner with PyMongoCrypt 1.21.4,
 plus the unmodified Rust driver for `client-bulkWrite-qe.json`.
@@ -31,7 +34,7 @@ is incompatible with PyMongoCrypt's version parser; the Rust driver and direct p
 
 ### AWS unified and corpus audit
 
-Use `build/py312/bin/python live_aws.py --audit` after the runner setup below. Each peer
+Use `build/py312/bin/python tools/live_aws.py --audit` after the runner setup below. Each peer
 has a fresh MongoDB 9.0.9 replica set with test commands enabled for timeout cases. The
 server starts before any test credentials are sourced. The runner populates credentials
 through in-memory fixture placeholders. Only fixed diagnostic categories are saved, never
@@ -61,7 +64,7 @@ creation, aliases, custom material, no-match rewrap, named-provider rewrap, and 
 both decrypt and encrypt phases. They are provider-restricted variants, not full passes of
 the multi-provider files. Missing temporary or second-account fixtures are recorded as skips.
 
-`build/py312/bin/python live_aws.py --corpus` passed for both library images using each
+`build/py312/bin/python tools/live_aws.py --corpus` passed for both library images using each
 schema source. Each pass covers the same **278 distinct fields** (122 AWS, 156 local),
 excluding BSON Symbol and DBPointer because PyMongo converts those wire types. Of the 278,
 84 use automatic encryption, 138 use successful explicit encryption and 56 must reject
@@ -98,7 +101,7 @@ fixture authorized for the vault's tenant before claiming live Azure interoperab
 Offline `oauth_probe.py` compares pinned-C key documents, cold decrypts, versioned keys,
 custom endpoints, named providers, rotating on-demand credentials, nine option errors and
 retry exhaustion. It independently verifies each synthetic GCP RS256 JWT. `mock_cloud.py`
-checks token reuse, multi-key reply decryption and rewrap to Azure and GCP. The [model](verification/README.md)
+checks token reuse, multi-key reply decryption and rewrap to Azure and GCP. The [model](../verification/README.md)
 checks two concurrent contexts. The Rust cache additionally separates scopes within a
 provider. Non-success OAuth and key responses retain selected protocol codes rather than
 echoing arbitrary response bodies, so full error-message parity is not claimed.
@@ -111,7 +114,7 @@ the IV/ciphertext split. Only the fresh Register secret is masked; the ID fields
 independent activation and encryption fixtures are adjusted to the Create reply's ID.
 Both libraries agree on split-feed byte counts, supplied identifiers, named providers,
 endpoint precedence, on-demand configuration, operation failures, invalid lengths and
-non-retryable network errors. The [verification notes](verification/README.md) cover
+non-retryable network errors. The [verification notes](../verification/README.md) cover
 the bounded Kani and TLC checks.
 
 The local `drivers-evergreen-tools` PyKMIP server ran over mutual TLS alongside a
@@ -213,7 +216,7 @@ scenarios, not the fraction of the library implemented.
   for the entire round before publishing, so both observations instead require a vault
   lookup. Both implementations reject the incomplete operation with the same status. Rust
   retries produce the same ciphertext after the key is supplied. See the [concurrency
-  checks](verification/README.md) for the modeled contract and limits.
+  checks](../verification/README.md) for the modeled contract and limits.
 
 ## Reproduce from `libmongocrypt-rs/`
 
@@ -223,22 +226,22 @@ The live tests use MongoDB 8.0 and 9.0 under `../mongodb-binaries/` and matching
 Stage the Rust library and install the matching upstream runner under ignored `build/`:
 
 ```sh
-python3 phase1.py
+python3 tools/phase1.py
 python3.12 -m venv build/py312
 build/py312/bin/python -m pip install 'pymongo[encryption]==4.20.3' 'pymongocrypt==1.21.4' pytest parameterized
 curl -fsSL https://files.pythonhosted.org/packages/source/p/pymongo/pymongo-4.20.3.tar.gz -o build/pymongo.tar.gz
 echo '2dc2e0ac5a1ee464889d22673c63942dcd5bc41ce231c7d5e29208efcc9ea450  build/pymongo.tar.gz' | shasum -a 256 -c -
 tar -xzf build/pymongo.tar.gz -C build pymongo-4.20.3/test
-build/py312/bin/python compat_audit.py
-AUDIT_SERVER=8.0 AUDIT_SPEC=fle2v2-Rangev2-WrongType build/py312/bin/python compat_audit.py
-build/py312/bin/python audit_probe.py
-build/py312/bin/python cache_probe.py
-build/py312/bin/python command_qe_probe.py
-build/py312/bin/python live_commands.py
-build/py312/bin/python rust_bulk.py --lookup
-AUDIT_SERVER=8.0 build/py312/bin/python rust_bulk.py --lookup
-build/py312/bin/python alias_probe.py
-build/py312/bin/python range_probe.py
+build/py312/bin/python tools/compat_audit.py
+AUDIT_SERVER=8.0 AUDIT_SPEC=fle2v2-Rangev2-WrongType build/py312/bin/python tools/compat_audit.py
+build/py312/bin/python tools/audit_probe.py
+build/py312/bin/python tools/cache_probe.py
+build/py312/bin/python tools/command_qe_probe.py
+build/py312/bin/python tools/live_commands.py
+build/py312/bin/python tools/rust_bulk.py --lookup
+AUDIT_SERVER=8.0 build/py312/bin/python tools/rust_bulk.py --lookup
+build/py312/bin/python tools/alias_probe.py
+build/py312/bin/python tools/range_probe.py
 ```
 
 `compat_audit.py` writes `build/audit-inventory.csv` for both corpora and

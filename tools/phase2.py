@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from phase0 import ROOT, REFERENCE, BSON, BUILD, LIB, CC, SEARCH
+from repo_paths import SMOKE, TOOLS
 
 
 def run(*cmd, **env):
@@ -24,19 +25,18 @@ def driver(exe, prefix, *args):
 def main():
     if sys.platform != 'darwin':
         raise SystemExit('Driver image verification currently uses macOS dyld')
-    run(sys.executable, 'phase1.py')
+    run(sys.executable, TOOLS / 'phase1.py')
     run('cargo', 'test', '--locked')
     candidate = ROOT / 'install'
     python = os.getenv('PYMONGOCRYPT_PYTHON', BUILD / 'py312/bin/python')
-    run(python, 'python_smoke.py', PYTHONPATH=str(REFERENCE.parent / 'bindings/python'),
+    run(python, TOOLS / 'python_smoke.py', PYTHONPATH=str(REFERENCE.parent / 'bindings/python'),
         PYMONGOCRYPT_LIB=str(candidate / 'lib' / LIB))
-    smoke = ROOT / 'driver-smoke'
     run(CC, '-Wall', '-Wextra', '-Werror', '-I', BSON / 'include/libbson-1.0',
-        '-I', BSON / 'include/libmongoc-1.0', '-L', BSON / 'lib', smoke / 'client.c',
+        '-I', BSON / 'include/libmongoc-1.0', '-L', BSON / 'lib', SMOKE / 'client.c',
         '-lmongoc-1.0', '-lbson-1.0', '-o', BUILD / 'c-smoke')
-    run('cargo', 'build', '--locked', '--manifest-path', smoke / 'Cargo.toml',
-        MONGOCRYPT_LIB_DIR=str(REFERENCE / 'lib'), CARGO_TARGET_DIR=str(smoke / 'target'))
-    for exe in (BUILD / 'c-smoke', smoke / 'target/debug/driver-smoke'):
+    run('cargo', 'build', '--locked', '--manifest-path', SMOKE / 'Cargo.toml',
+        MONGOCRYPT_LIB_DIR=str(REFERENCE / 'lib'), CARGO_TARGET_DIR=str(SMOKE / 'target'))
+    for exe in (BUILD / 'c-smoke', SMOKE / 'target/debug/driver-smoke'):
         for prefix in (REFERENCE, candidate):
             driver(exe, prefix)
 
