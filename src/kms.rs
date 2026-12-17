@@ -178,8 +178,15 @@ impl Exchange {
         }
         // Deserialize borrowed strings: a successful Decrypt body contains key
         // material. Do not include it in diagnostics or create JSON value trees.
-        let reply: Reply =
-            serde_json::from_slice(&body).map_err(|_| "Error parsing JSON in KMS response")?;
+        let reply: Reply = serde_json::from_slice(&body).map_err(|err| {
+            // Drivers recognize libbson's "parse error". Only report the location:
+            // serde's error text may quote values from the response.
+            format!(
+                "Error parsing JSON in KMS response 'parse error at line {} column {}'. HTTP status={status}.",
+                err.line(),
+                err.column()
+            )
+        })?;
         let (value, field) = match (protocol, action) {
             (_, Action::Auth) => {
                 if reply.access_token.is_none() {

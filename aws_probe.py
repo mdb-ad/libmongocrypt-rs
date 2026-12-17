@@ -266,6 +266,27 @@ def exercise(lib, name='aws', legacy=False, demand=False):
     return creation, trace, ciphertext, doc
 
 
+def tls_mock_error(lib, name):
+    # Evergreen's TLS mock expects Host: localhost; the driver uses 127.0.0.1.
+    d = lib.dll
+    master = dict(MASTER, provider=name, endpoint='127.0.0.1:9002')
+    with client(lib, name) as handle, context(lib, handle) as ctx:
+        assert d.mongocrypt_ctx_setopt_key_encryption_key(ctx, lib.data_binary(BSON.encode(master)))
+        assert d.mongocrypt_ctx_datakey_init(ctx)
+        child = d.mongocrypt_ctx_next_kms_ctx(ctx)
+        assert child
+        response = b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\nUnexpected host'
+        assert 'error' in serve(lib, child, response)
+        status = d.mongocrypt_status_new()
+        try:
+            assert not d.mongocrypt_kms_ctx_status(child, status)
+            assert d.mongocrypt_status_code(status) == 1
+            message = d.mongocrypt_status_message(status, None)
+            assert b'parse error' in message.lower() and b'HTTP status=200' in message, lib.path
+        finally:
+            d.mongocrypt_status_destroy(status)
+
+
 def failures(lib, doc):
     d = lib.dll
     results = []
@@ -293,6 +314,9 @@ if __name__ == '__main__':
         bind(lib)
         require_opt_in(lib)
         print(lib.path, lib.version())
+        for name in ('aws', 'aws:with_tls'):
+            tls_mock_error(lib, name)
+    print('PASS kms_tls_options parse error for default and named AWS providers')
     assert invalid_options(ref) == invalid_options(rust)
     print('PASS 14 exact provider, master key and endpoint validation errors')
     for opts in ({}, {'name': 'aws:blue'}, {'legacy': True}, {'demand': True}):
