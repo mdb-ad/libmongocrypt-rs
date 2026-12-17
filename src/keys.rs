@@ -67,34 +67,33 @@ pub fn providers(bytes: &[u8]) -> std::result::Result<Providers, String> {
             .as_document()
             .ok_or("expected KMS provider document")?;
         let doc = document(doc.as_bytes())?;
-        if named(name.as_str(), "aws")
-            || oauth::supported(name.as_str())
-            || named(name.as_str(), "kmip")
-        {
-            let creds = if doc.iter().next().is_none() {
-                if name.as_str().contains(':') {
-                    return Err(format!(
-                        "Unexpected empty document for named KMS provider: '{}'. On-demand credentials are not supported for named KMS providers.",
-                        name.as_str()
-                    ));
-                }
-                Provider::Deferred
-            } else {
-                let parsed = if named(name.as_str(), "aws") {
-                    Credentials::parse(doc).map(Provider::Aws)
-                } else if named(name.as_str(), "kmip") {
-                    crate::provider::kmip_provider(doc).map(Provider::Kmip)
-                } else {
-                    oauth::Identity::parse(name.as_str(), doc).map(Provider::Cloud)
-                };
-                parsed
-                    .map_err(|e| format!("Failed to parse KMS provider `{}`: {e}", name.as_str()))?
-            };
-            result.insert(name.to_string(), creds);
+        let name = name.as_str();
+        let local = named(name, "local");
+        let aws = named(name, "aws");
+        let kmip = named(name, "kmip");
+        if !(local || aws || kmip || oauth::supported(name)) {
+            return Err("unsupported KMS provider".into());
+        }
+        if doc.iter().next().is_none() {
+            if name.contains(':') {
+                return Err(format!(
+                    "Unexpected empty document for named KMS provider: '{name}'. On-demand credentials are not supported for named KMS providers."
+                ));
+            }
+            result.insert(name.to_string(), Provider::Deferred);
             continue;
         }
-        if !named(name.as_str(), "local") {
-            return Err("unsupported KMS provider".into());
+        if !local {
+            let creds = if aws {
+                Credentials::parse(doc).map(Provider::Aws)
+            } else if kmip {
+                crate::provider::kmip_provider(doc).map(Provider::Kmip)
+            } else {
+                oauth::Identity::parse(name, doc).map(Provider::Cloud)
+            }
+            .map_err(|e| format!("Failed to parse KMS provider `{name}`: {e}"))?;
+            result.insert(name.to_string(), creds);
+            continue;
         }
         if doc.iter().count() != 1 {
             return Err("expected only local key".into());

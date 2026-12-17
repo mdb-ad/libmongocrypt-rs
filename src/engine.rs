@@ -585,12 +585,7 @@ impl Context {
                 .push(Job::Create(master.clone(), Arc::new(key)));
             self.dispatch()?;
         } else {
-            let kek = self
-                .client
-                .providers
-                .get(&master.name)
-                .ok_or("unconfigured KMS provider")?
-                .local()?;
+            let kek = self.provider(&master.name)?.local()?;
             self.work = Some(Work::Create(keys::wrap(&self.client.backend, kek, &key)?));
             self.phase = Phase::Ready;
         }
@@ -667,12 +662,7 @@ impl Context {
             }
             self.batch.pending.push(Job::Decrypt(doc));
         } else {
-            let kek = self
-                .client
-                .providers
-                .get(&doc.master.name)
-                .ok_or("unconfigured KMS provider")?
-                .local()?;
+            let kek = self.provider(&doc.master.name)?.local()?;
             let raw = self.client.backend.decrypt(kek, &[], &doc.wrapped)?;
             self.broker.store(doc.open(&raw)?);
         }

@@ -86,16 +86,17 @@ impl Context {
             self.detail = Some(e);
             "invalid KMS providers"
         })?;
-        if providers.is_empty()
-            || providers.iter().any(|(name, p)| {
-                p.deferred()
-                    || !self
-                        .client
-                        .providers
-                        .get(name)
-                        .is_some_and(Provider::deferred)
-            })
-        {
+        if providers.is_empty() {
+            return Err("no kms provider set");
+        }
+        if providers.iter().any(|(name, p)| {
+            p.deferred()
+                || !self
+                    .client
+                    .providers
+                    .get(name)
+                    .is_some_and(Provider::deferred)
+        }) {
             return Err("invalid on-demand KMS credentials");
         }
         self.credentials = providers;
@@ -262,12 +263,7 @@ impl Context {
                     .pending
                     .push(Job::Rewrap(entry.id, master.clone(), entry.key.clone()));
             } else {
-                let kek = self
-                    .client
-                    .providers
-                    .get(&master.name)
-                    .ok_or("unconfigured KMS provider")?
-                    .local()?;
+                let kek = self.provider(&master.name)?.local()?;
                 docs.push(update(
                     entry.id,
                     master,
